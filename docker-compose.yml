@@ -20,7 +20,7 @@ services:
 
   video_segmenter:
     build:
-      context: ../video_segmenter
+      context: ../../c/video_segmenter
     container_name: video_segmenter
     environment:
       - WATCH_DIR=/data/uploads
