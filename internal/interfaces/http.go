@@ -3,6 +3,7 @@ package interfaces
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -73,6 +74,8 @@ func (h *HTTPServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	const maxSize = 2 << 30 // 2GB
+	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
 	mr := multipart.NewReader(r.Body, boundary)
 	part, err := mr.NextPart()
 	if err != nil {
@@ -101,10 +104,16 @@ func (h *HTTPServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	const maxSize = 2 << 30 // 2GB
-	if _, err := io.Copy(f, io.LimitReader(part, maxSize)); err != nil {
+	if _, err := io.Copy(f, part); err != nil {
 		f.Close()
 		os.Remove(tempPath)
+
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			h.sendError(w, http.StatusRequestEntityTooLarge, "file too large (max 2GB)")
+			return
+		}
+
 		h.sendError(w, http.StatusInternalServerError, "failed to write file")
 		return
 	}
