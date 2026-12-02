@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 	"video-orchestrator/internal/infrastructure/logger"
@@ -40,6 +41,14 @@ func main() {
 	go watcher.Start(ctx, log)
 
 	httpServer := interfaces.NewHTTPServer(repo, uploadDir, streamsDir, log)
+
+	if v := os.Getenv("MAX_UPLOAD_BYTES"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			log.WithField("value", v).Fatal("invalid MAX_UPLOAD_BYTES")
+		}
+		httpServer.SetMaxUploadBytes(n)
+	}
 
 	go func() {
 		<-ctx.Done()

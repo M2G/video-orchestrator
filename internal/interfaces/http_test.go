@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"video-orchestrator/internal/domain"
@@ -22,6 +23,7 @@ var (
 	testUploadDir  string
 	testStreamsDir string
 	testRepo       *mockRepoHTTP
+	testHTTP       *interfaces.HTTPServer
 )
 
 func TestMain(m *testing.M) {
@@ -31,11 +33,42 @@ func TestMain(m *testing.M) {
 	defer os.RemoveAll(testStreamsDir)
 
 	testRepo = defaultRepoHTTP()
-	interfaces.NewHTTPServer(testRepo, testUploadDir, testStreamsDir, noopLogger())
+	testHTTP = interfaces.NewHTTPServer(testRepo, testUploadDir, testStreamsDir, noopLogger())
 	testServer = httptest.NewServer(http.DefaultServeMux)
 	defer testServer.Close()
 
 	m.Run()
+}
+
+func TestHandleUpload_TooLarge_Returns413(t *testing.T) {
+	var created atomic.Bool
+	testRepo.createJobFn = func(_ context.Context, filename string) (domain.VideoJob, error) {
+		created.Store(true)
+		return domain.VideoJob{ID: 1, Filename: filename}, nil
+	}
+	testHTTP.SetMaxUploadBytes(1024)
+	t.Cleanup(func() {
+		testHTTP.SetMaxUploadBytes(2 << 30)
+		testRepo.createJobFn = defaultRepoHTTP().createJobFn
+	})
+
+	body, contentType := multipartBody(t, "big.mp4", bytes.Repeat([]byte("x"), 4096))
+
+	resp, err := http.Post(testServer.URL+"/jobs", contentType, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected 413, got %d", resp.StatusCode)
+	}
+	if created.Load() {
+		t.Error("no job must be created for an oversized upload")
+	}
+	if tmp, _ := filepath.Glob(filepath.Join(testUploadDir, ".tmp-*")); len(tmp) != 0 {
+		t.Errorf("temporary files left behind: %v", tmp)
+	}
 }
 
 func TestHandleUpload_Success(t *testing.T) {

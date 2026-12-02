@@ -20,20 +20,28 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+const defaultMaxUploadBytes = 2 << 30 // 2GB
+
 type HTTPServer struct {
-	repo       domain.Repository
-	uploadDir  string
-	streamsDir string
-	log        *logrus.Logger
-	server     *http.Server
+	repo           domain.Repository
+	uploadDir      string
+	streamsDir     string
+	log            *logrus.Logger
+	server         *http.Server
+	maxUploadBytes int64
+}
+
+func (h *HTTPServer) SetMaxUploadBytes(n int64) {
+	h.maxUploadBytes = n
 }
 
 func NewHTTPServer(repo domain.Repository, uploadDir string, streamsDir string, log *logrus.Logger) *HTTPServer {
 	h := &HTTPServer{
-		repo:       repo,
-		uploadDir:  uploadDir,
-		streamsDir: streamsDir,
-		log:        log,
+		repo:           repo,
+		uploadDir:      uploadDir,
+		streamsDir:     streamsDir,
+		log:            log,
+		maxUploadBytes: defaultMaxUploadBytes,
 	}
 
 	http.HandleFunc("GET /test", h.test)
@@ -74,8 +82,7 @@ func (h *HTTPServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	const maxSize = 2 << 30 // 2GB
-	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
+	r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes)
 	mr := multipart.NewReader(r.Body, boundary)
 	part, err := mr.NextPart()
 	if err != nil {
