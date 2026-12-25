@@ -1,6 +1,7 @@
 package interfaces
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -47,6 +48,7 @@ func NewHTTPServer(repo domain.Repository, uploadDir string, streamsDir string, 
 	http.HandleFunc("GET /test", h.test)
 	http.HandleFunc("POST /jobs", h.handleUpload)
 	http.HandleFunc("GET /jobs/{id}", h.handleGetJob)
+	http.HandleFunc("GET /jobs/{id}/download", h.handleDownload)
 	http.HandleFunc("GET /streams/video/{id}/{filename}", h.handleServeFile)
 
 	h.server = &http.Server{}
@@ -172,6 +174,73 @@ func (h *HTTPServer) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		"filename": job.Filename,
 		"status":   job.Status,
 	})
+}
+
+// handleDownload renvoie un zip du contenu produit (playlist .m3u8 + segments .ts)
+// d'un job termine. Le zip est ecrit en flux, sans fichier temporaire.
+func (h *HTTPServer) handleDownload(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		h.sendError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+
+	job, err := h.repo.GetJobByID(r.Context(), id)
+	if err != nil {
+		h.sendError(w, http.StatusNotFound, "job not found")
+		return
+	}
+
+	if job.Status != domain.StatusDone {
+		h.sendError(w, http.StatusConflict, "job not done")
+		return
+	}
+
+	dir := filepath.Join(h.streamsDir, strconv.FormatInt(id, 10))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		h.sendError(w, http.StatusNotFound, "no content for this job")
+		return
+	}
+
+	name := strings.TrimSuffix(job.Filename, ".mp4") + ".zip"
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+
+	zw := zip.NewWriter(w)
+	for _, entry := range entries {
+		ext := filepath.Ext(entry.Name())
+		// memes types que ceux servis par handleServeFile
+		if entry.IsDir() || (ext != ".m3u8" && ext != ".ts") {
+			continue
+		}
+
+		if err := h.addToZip(zw, filepath.Join(dir, entry.Name()), entry.Name()); err != nil {
+			h.log.WithError(err).WithField("job_id", id).Error("zip_failed")
+			return
+		}
+	}
+
+	if err := zw.Close(); err != nil {
+		h.log.WithError(err).WithField("job_id", id).Error("zip_close_failed")
+	}
+}
+
+func (h *HTTPServer) addToZip(zw *zip.Writer, path, name string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	// Store : les segments .ts sont deja compresses, Deflate ne ferait que perdre du temps
+	zf, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+	if err != nil {
+		return err
+	}
+
+	_, err = io.Copy(zf, f)
+	return err
 }
 
 func (h *HTTPServer) handleServeFile(w http.ResponseWriter, r *http.Request) {
