@@ -5,8 +5,9 @@ services:
       target: dev
     container_name: video_orchestrator
     volumes:
-      - uploads:/data/uploads
-      - streams:/data/streams
+      # dossiers du Mac (dev) : ~4x plus rapide que les volumes nommés de Docker Desktop (17,8 -> 67,7 Mo/s mesurés)
+      - ./data/uploads:/data/uploads
+      - ./data/streams:/data/streams
     environment:
       - UPLOAD_DIR=/data/uploads
       - STREAMS_DIR=/data/streams
@@ -27,8 +28,8 @@ services:
       - OUTPUT_DIR=/data/streams
       - SEGMENT_DURATION=10
     volumes:
-      - uploads:/data/uploads
-      - streams:/data/streams
+      - ./data/uploads:/data/uploads
+      - ./data/streams:/data/streams
     restart: always
 
   postgres:
@@ -64,5 +65,3 @@ services:
 
 volumes:
   postgres-data:
-  uploads:
-  streams:
