@@ -1,6 +1,11 @@
 package domain
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+var ErrJobNotFound = errors.New("job not found")
 
 type JobStatus string
 

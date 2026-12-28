@@ -29,11 +29,19 @@ type HTTPServer struct {
 	streamsDir     string
 	log            *logrus.Logger
 	server         *http.Server
+	mux            *http.ServeMux
 	maxUploadBytes int64
+	metrics        *Metrics
 }
 
 func (h *HTTPServer) SetMaxUploadBytes(n int64) {
 	h.maxUploadBytes = n
+}
+
+// SetMetrics active la mesure de chaque requête (middleware). À appeler avant Start.
+func (h *HTTPServer) SetMetrics(m *Metrics) {
+	h.metrics = m
+	h.server.Handler = m.Middleware(h.mux)
 }
 
 func NewHTTPServer(repo domain.Repository, uploadDir string, streamsDir string, log *logrus.Logger) *HTTPServer {
@@ -45,13 +53,20 @@ func NewHTTPServer(repo domain.Repository, uploadDir string, streamsDir string, 
 		maxUploadBytes: defaultMaxUploadBytes,
 	}
 
-	http.HandleFunc("GET /test", h.test)
-	http.HandleFunc("POST /jobs", h.handleUpload)
-	http.HandleFunc("GET /jobs/{id}", h.handleGetJob)
-	http.HandleFunc("GET /jobs/{id}/download", h.handleDownload)
-	http.HandleFunc("GET /streams/video/{id}/{filename}", h.handleServeFile)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /test", h.test)
+	mux.HandleFunc("POST /jobs", h.handleUpload)
+	mux.HandleFunc("GET /jobs/{id}", h.handleGetJob)
+	mux.HandleFunc("GET /jobs/{id}/download", h.handleDownload)
+	mux.HandleFunc("GET /streams/video/{id}/{filename}", h.handleServeFile)
 
-	h.server = &http.Server{}
+	h.mux = mux
+	h.server = &http.Server{
+		Handler: mux,
+		// pas de ReadTimeout/WriteTimeout globaux : ils couperaient les uploads et téléchargements de plusieurs Go
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 
 	return h
 }
@@ -60,6 +75,9 @@ func (h *HTTPServer) test(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
 	w.WriteHeader(http.StatusOK)
 }
+
+// Handler renvoie le handler racine (utile pour les tests).
+func (h *HTTPServer) Handler() http.Handler { return h.server.Handler }
 
 func (h *HTTPServer) Start(addr string) error {
 	h.server.Addr = addr
@@ -96,11 +114,6 @@ func (h *HTTPServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	originalFilename := part.FileName()
 	if !strings.HasSuffix(originalFilename, ".mp4") {
 		h.sendError(w, http.StatusBadRequest, "only MP4 files are accepted")
-		return
-	}
-
-	if err := os.MkdirAll(h.uploadDir, 0755); err != nil {
-		h.sendError(w, http.StatusInternalServerError, "failed to create upload dir")
 		return
 	}
 
@@ -148,6 +161,7 @@ func (h *HTTPServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.metrics.JobCreated()
 	h.log.WithField("job_id", job.ID).Info("job_created")
 	h.sendJSON(w, http.StatusCreated, map[string]any{
 		"job_id":   job.ID,
@@ -165,7 +179,7 @@ func (h *HTTPServer) handleGetJob(w http.ResponseWriter, r *http.Request) {
 
 	job, err := h.repo.GetJobByID(r.Context(), id)
 	if err != nil {
-		h.sendError(w, http.StatusNotFound, "job not found")
+		h.sendJobError(w, id, err)
 		return
 	}
 
@@ -187,7 +201,7 @@ func (h *HTTPServer) handleDownload(w http.ResponseWriter, r *http.Request) {
 
 	job, err := h.repo.GetJobByID(r.Context(), id)
 	if err != nil {
-		h.sendError(w, http.StatusNotFound, "job not found")
+		h.sendJobError(w, id, err)
 		return
 	}
 
@@ -261,6 +275,16 @@ func (h *HTTPServer) handleServeFile(w http.ResponseWriter, r *http.Request) {
 	filePath := filepath.Join(h.streamsDir, id, filename)
 	w.Header().Set("Cache-Control", "public, max-age=31536000")
 	http.ServeFile(w, r, filePath)
+}
+
+// sendJobError : 404 seulement si le job n'existe pas, 500 pour toute autre erreur (base indisponible...).
+func (h *HTTPServer) sendJobError(w http.ResponseWriter, id int64, err error) {
+	if errors.Is(err, domain.ErrJobNotFound) {
+		h.sendError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	h.log.WithError(err).WithField("job_id", id).Error("get_job_failed")
+	h.sendError(w, http.StatusInternalServerError, "internal error")
 }
 
 func (h *HTTPServer) sendJSON(w http.ResponseWriter, status int, body interface{}) {

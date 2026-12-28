@@ -19,7 +19,7 @@ func setupDB(t *testing.T) *repository.SQLCRepository {
 	}
 
 	ctx := context.Background()
-	pool, err := db.NewPool(ctx, connString)
+	pool, err := db.NewPool(ctx, connString, 0)
 	if err != nil {
 		t.Fatalf("failed to connect to database: %v", err)
 	}

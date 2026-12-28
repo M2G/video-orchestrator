@@ -55,6 +55,12 @@ SET status = 'FAILED',
 WHERE id = $1
   AND status = 'PENDING';
 
+-- name: ListStalePending :many
+SELECT id
+FROM video_jobs
+WHERE status = 'PENDING'
+  AND created_at < now() - (sqlc.arg(timeout_minutes)::int * interval '1 minute');
+
 -- name: GetJobByID :one
 SELECT *
 FROM video_jobs

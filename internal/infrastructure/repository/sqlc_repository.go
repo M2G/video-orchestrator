@@ -53,7 +53,7 @@ func (r *SQLCRepository) GetJobByID(ctx context.Context, id int64) (domain.Video
 	row, err := r.q.GetJobByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.VideoJobDetails{}, fmt.Errorf("job not found: %d", id)
+			return domain.VideoJobDetails{}, fmt.Errorf("%w: %d", domain.ErrJobNotFound, id)
 		}
 		return domain.VideoJobDetails{}, err
 	}
@@ -63,7 +63,7 @@ func (r *SQLCRepository) GetJobByID(ctx context.Context, id int64) (domain.Video
 			ID:       row.ID,
 			Filename: row.Filename,
 		},
-		Status: domain.JobStatus(fmt.Sprintf("%v", row.Status)),
+		Status: domain.JobStatus(row.Status),
 	}, nil
 }
 
@@ -73,4 +73,29 @@ func (r *SQLCRepository) DeleteDoneOlderThan(ctx context.Context, days int) ([]i
 		return nil, fmt.Errorf("delete old done jobs: %w", err)
 	}
 	return ids, nil
+}
+
+func (r *SQLCRepository) CountByStatus(ctx context.Context) (map[string]int64, error) {
+	rows, err := r.q.CountByStatus(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("count jobs by status: %w", err)
+	}
+
+	counts := make(map[string]int64, len(rows))
+	for _, row := range rows {
+		counts[row.Status] = row.Count
+	}
+	return counts, nil
+}
+
+func (r *SQLCRepository) ListStalePending(ctx context.Context, timeoutMinutes int) ([]int64, error) {
+	ids, err := r.q.ListStalePending(ctx, int32(timeoutMinutes))
+	if err != nil {
+		return nil, fmt.Errorf("list stale pending jobs: %w", err)
+	}
+	return ids, nil
+}
+
+func (r *SQLCRepository) MarkPendingFailed(ctx context.Context, id int64) error {
+	return r.q.MarkPendingFailed(ctx, id)
 }

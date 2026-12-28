@@ -131,6 +131,33 @@ func (q *Queries) JobExists(ctx context.Context, id int64) (bool, error) {
 	return exists, err
 }
 
+const listStalePending = `-- name: ListStalePending :many
+SELECT id
+FROM video_jobs
+WHERE status = 'PENDING'
+  AND created_at < now() - ($1::int * interval '1 minute')
+`
+
+func (q *Queries) ListStalePending(ctx context.Context, timeoutMinutes int32) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listStalePending, timeoutMinutes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockAndMarkProcessing = `-- name: LockAndMarkProcessing :many
 UPDATE video_jobs
 SET status    = 'PROCESSING',

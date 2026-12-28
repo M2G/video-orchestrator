@@ -29,7 +29,11 @@ func main() {
 	streamsDir := requireEnv("STREAMS_DIR", log)
 	addr := getEnv("HTTP_ADDR", ":8181")
 
-	pool, err := db.NewPool(ctx, connString)
+	if err := os.MkdirAll(uploadDir, 0755); err != nil {
+		log.WithError(err).Fatal("cannot create upload dir")
+	}
+
+	pool, err := db.NewPool(ctx, connString, int32(envInt("DB_MAX_CONNS", 10, log)))
 	if err != nil {
 		log.WithError(err).Fatal("database init failed")
 	}
@@ -37,10 +41,32 @@ func main() {
 
 	repo := repository.New(pool)
 
+	metrics := interfaces.NewMetrics(repo)
+	metrics.RegisterPool(pool)
+
+	reaper := interfaces.NewReaper(repo, envDuration("PENDING_TIMEOUT", time.Hour, log), time.Minute)
+	go reaper.Start(ctx, log)
+
 	watcher := interfaces.NewWatcher(streamsDir, repo)
+	watcher.SetMetrics(metrics)
 	go watcher.Start(ctx, log)
 
 	httpServer := interfaces.NewHTTPServer(repo, uploadDir, streamsDir, log)
+	httpServer.SetMetrics(metrics)
+
+	// /metrics sur un port à part, non publié dans le compose : pas exposé avec l'API
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("GET /metrics", metrics.Handler())
+	metricsServer := &http.Server{
+		Addr:              getEnv("METRICS_ADDR", ":9091"),
+		Handler:           metricsMux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.WithError(err).Error("metrics_server_error")
+		}
+	}()
 
 	if v := os.Getenv("MAX_UPLOAD_BYTES"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
@@ -60,6 +86,9 @@ func main() {
 		if err := httpServer.Stop(shutdownCtx); err != nil {
 			log.WithError(err).Error("http_shutdown_error")
 		}
+		if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+			log.WithError(err).Error("metrics_shutdown_error")
+		}
 
 		log.Info("shutdown_complete")
 	}()
@@ -77,6 +106,30 @@ func requireEnv(key string, log *logrus.Logger) string {
 		log.WithField("key", key).Fatal("missing required env var")
 	}
 	return val
+}
+
+func envInt(key string, fallback int, log *logrus.Logger) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		log.WithField("key", key).WithField("value", v).Fatal("invalid integer env var")
+	}
+	return n
+}
+
+func envDuration(key string, fallback time.Duration, log *logrus.Logger) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		log.WithField("key", key).WithField("value", v).Fatal("invalid duration env var")
+	}
+	return d
 }
 
 func getEnv(key, fallback string) string {

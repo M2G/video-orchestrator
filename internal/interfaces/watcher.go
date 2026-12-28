@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"strconv"
-	"sync"
 	"time"
 
 	"video-orchestrator/internal/domain"
@@ -12,9 +11,12 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+const watcherInterval = 2 * time.Second
+
 type Watcher struct {
 	streamsDir string
 	repo       domain.Repository
+	metrics    *Metrics
 }
 
 func NewWatcher(streamsDir string, repo domain.Repository) *Watcher {
@@ -24,74 +26,79 @@ func NewWatcher(streamsDir string, repo domain.Repository) *Watcher {
 	}
 }
 
+// SetMetrics doit être appelé avant Start.
+func (w *Watcher) SetMetrics(m *Metrics) { w.metrics = m }
+
+// Start scanne streamsDir toutes les 2 s. Un seul goroutine, traitement séquentiel :
+// un fichier .m3u8 = un UPDATE en base, ce n'est pas un travail qui justifie du parallélisme.
 func (w *Watcher) Start(ctx context.Context, log *logrus.Logger) {
 	log.Info("watcher_started")
 
-	var mu sync.Mutex
 	seen := make(map[string]struct{})
+	ticker := time.NewTicker(watcherInterval)
+	defer ticker.Stop()
 
 	for {
+		w.scan(ctx, log, seen)
+
 		select {
 		case <-ctx.Done():
 			log.Info("watcher_stopped")
 			return
+		case <-ticker.C:
+		}
+	}
+}
 
-		default:
-			pattern := filepath.Join(w.streamsDir, "*", "*.m3u8")
-			matches, err := filepath.Glob(pattern)
-			if err != nil {
-				log.WithError(err).Error("glob_failed")
-				continue
-			}
+func (w *Watcher) scan(ctx context.Context, log *logrus.Logger, seen map[string]struct{}) {
+	matches, err := filepath.Glob(filepath.Join(w.streamsDir, "*", "*.m3u8"))
+	if err != nil {
+		log.WithError(err).Error("glob_failed")
+		return
+	}
 
-			for _, match := range matches {
-				mu.Lock()
-				_, already := seen[match]
-				if !already {
-					seen[match] = struct{}{}
-				}
-				mu.Unlock()
-				if already {
-					continue
-				}
+	current := make(map[string]struct{}, len(matches))
 
-				dir := filepath.Dir(match)
-				videoID := filepath.Base(dir)
+	for _, match := range matches {
+		current[match] = struct{}{}
 
-				id, err := strconv.ParseInt(videoID, 10, 64)
-				if err != nil {
-					log.WithField("dir", dir).Warn("invalid_video_id")
-					continue
-				}
+		if _, already := seen[match]; already {
+			continue
+		}
+		seen[match] = struct{}{}
 
-				go func(jobID int64, path string) {
-					exists, err := w.repo.Exists(ctx, jobID)
-					if err != nil {
-						log.WithError(err).WithField("job_id", jobID).Error("exists_check_failed")
-						return
-					}
-					if !exists {
-						log.WithField("job_id", jobID).Warn("job_not_found")
-						return
-					}
+		dir := filepath.Dir(match)
+		id, err := strconv.ParseInt(filepath.Base(dir), 10, 64)
+		if err != nil {
+			log.WithField("dir", dir).Warn("invalid_video_id")
+			continue
+		}
 
-					if err := w.repo.MarkDone(ctx, jobID); err != nil {
-						log.WithError(err).WithField("job_id", jobID).Error("mark_done_failed")
-						mu.Lock()
-						delete(seen, path) // retry au prochain tick
-						mu.Unlock()
-						return
-					}
+		exists, err := w.repo.Exists(ctx, id)
+		if err != nil {
+			log.WithError(err).WithField("job_id", id).Error("exists_check_failed")
+			delete(seen, match) // retry au prochain tick
+			continue
+		}
+		if !exists {
+			log.WithField("job_id", id).Warn("job_not_found")
+			continue
+		}
 
-					log.WithField("job_id", jobID).Info("job_complete")
-				}(id, match)
-			}
+		if err := w.repo.MarkDone(ctx, id); err != nil {
+			log.WithError(err).WithField("job_id", id).Error("mark_done_failed")
+			delete(seen, match) // retry au prochain tick
+			continue
+		}
 
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2 * time.Second):
-			}
+		w.metrics.JobCompleted()
+		log.WithField("job_id", id).Info("job_complete")
+	}
+
+	// oublie les fichiers disparus (nettoyage des anciens jobs) : la map ne grossit pas indéfiniment
+	for path := range seen {
+		if _, ok := current[path]; !ok {
+			delete(seen, path)
 		}
 	}
 }

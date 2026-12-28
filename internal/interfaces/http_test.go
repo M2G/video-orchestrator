@@ -34,7 +34,7 @@ func TestMain(m *testing.M) {
 
 	testRepo = defaultRepoHTTP()
 	testHTTP = interfaces.NewHTTPServer(testRepo, testUploadDir, testStreamsDir, noopLogger())
-	testServer = httptest.NewServer(http.DefaultServeMux)
+	testServer = httptest.NewServer(testHTTP.Handler())
 	defer testServer.Close()
 
 	m.Run()
@@ -152,7 +152,7 @@ func TestHandleGetJob_Success(t *testing.T) {
 
 func TestHandleGetJob_NotFound(t *testing.T) {
 	testRepo.getJobByIDFn = func(_ context.Context, id int64) (domain.VideoJobDetails, error) {
-		return domain.VideoJobDetails{}, fmt.Errorf("job not found")
+		return domain.VideoJobDetails{}, fmt.Errorf("%w: %d", domain.ErrJobNotFound, id)
 	}
 
 	resp, err := http.Get(testServer.URL + "/jobs/99")
@@ -163,6 +163,23 @@ func TestHandleGetJob_NotFound(t *testing.T) {
 
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("expected 404, got %d", resp.StatusCode)
+	}
+}
+
+func TestHandleGetJob_DBError_Returns500(t *testing.T) {
+	testRepo.getJobByIDFn = func(_ context.Context, id int64) (domain.VideoJobDetails, error) {
+		return domain.VideoJobDetails{}, errors.New("connection refused")
+	}
+	t.Cleanup(func() { testRepo.getJobByIDFn = defaultRepoHTTP().getJobByIDFn })
+
+	resp, err := http.Get(testServer.URL + "/jobs/99")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", resp.StatusCode)
 	}
 }
 
