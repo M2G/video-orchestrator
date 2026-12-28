@@ -27,6 +27,10 @@ services:
       - WATCH_DIR=/data/uploads
       - OUTPUT_DIR=/data/streams
       - SEGMENT_DURATION=10
+      # le backend dépose ses fichiers par renommage atomique : pas besoin d'attendre 2 s par fichier
+      - STABILITY_CHECK=0
+      # thread de lecture séparé du thread d'écriture (2,3x plus rapide mesuré sur un fichier de 204 Mo) ; 0 pour le désactiver
+      - SEGMENTER_PIPELINE=1
     volumes:
       - ./data/uploads:/data/uploads
       - ./data/streams:/data/streams
