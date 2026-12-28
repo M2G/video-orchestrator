@@ -211,6 +211,19 @@ func (q *Queries) MarkFailed(ctx context.Context, id int64) error {
 	return err
 }
 
+const markPendingFailed = `-- name: MarkPendingFailed :exec
+UPDATE video_jobs
+SET status = 'FAILED',
+    updated_at = now()
+WHERE id = $1
+  AND status = 'PENDING'
+`
+
+func (q *Queries) MarkPendingFailed(ctx context.Context, id int64) error {
+	_, err := q.db.Exec(ctx, markPendingFailed, id)
+	return err
+}
+
 const markRetry = `-- name: MarkRetry :exec
 UPDATE video_jobs
 SET retry_count   = retry_count + 1,

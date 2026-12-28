@@ -48,6 +48,13 @@ SET status    = 'FAILED',
     updated_at = now()
 WHERE id = $1;
 
+-- name: MarkPendingFailed :exec
+UPDATE video_jobs
+SET status = 'FAILED',
+    updated_at = now()
+WHERE id = $1
+  AND status = 'PENDING';
+
 -- name: GetJobByID :one
 SELECT *
 FROM video_jobs

@@ -6,3 +6,4 @@ configuration/env/*.env
 bin/
 tmp/
 data/
+vendor/
