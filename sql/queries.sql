@@ -28,7 +28,8 @@ SET status    = 'DONE',
     locked_at = NULL,
     locked_by = NULL,
     updated_at = now()
-WHERE id = $1;
+WHERE id = $1
+  AND status <> 'DONE';
 
 -- name: MarkRetry :exec
 UPDATE video_jobs

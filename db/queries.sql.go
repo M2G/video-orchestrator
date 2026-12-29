@@ -217,6 +217,7 @@ SET status    = 'DONE',
     locked_by = NULL,
     updated_at = now()
 WHERE id = $1
+  AND status <> 'DONE'
 `
 
 func (q *Queries) MarkDone(ctx context.Context, id int64) error {
