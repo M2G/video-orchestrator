@@ -1,0 +1,38 @@
+groups:
+  - name: video-orchestrator
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.job }} ne répond plus au scrape"
+
+      - alert: JobsFailed
+        expr: video_jobs{status="FAILED"} > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} job(s) en FAILED"
+
+      - alert: QueueNotDraining
+        expr: video_jobs{status="PENDING"} > 0 and on() increase(video_jobs_completed_total[15m]) == 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Des jobs PENDING mais aucun terminé depuis 15 min (segmenter arrêté ?)"
+
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_requests_total{code=~"5.."}[5m])) / sum(rate(http_requests_total[5m])) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Plus de 5 % de réponses 5xx sur l'API"
+
+      - alert: DBPoolSaturated
+        expr: rate(db_pool_empty_acquires_total[5m]) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Le pool PostgreSQL est saturé : des requêtes attendent une connexion"
