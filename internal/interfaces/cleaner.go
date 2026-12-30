@@ -27,8 +27,12 @@ const (
 	trashDirName   = ".trash"
 )
 
-// entrées valides de la corbeille : "<id>-<horodatage en ns>"
+// entrées valides de la corbeille des flux : "<id>-<horodatage en ns>" (répertoire)
 var trashEntry = regexp.MustCompile(`^\d+-\d+$`)
+
+// entrées valides de la corbeille des uploads : "<id>-<horodatage en ns>.mp4.del" (fichier).
+// L'extension .del évite qu'un MP4 mis à la corbeille soit repris par video_segmenter.
+var uploadTrashEntry = regexp.MustCompile(`^\d+-\d+\.mp4\.del$`)
 
 // JobPurger : accès base du cleaner. Ne supprime que des jobs DONE.
 type JobPurger interface {
@@ -40,6 +44,7 @@ type JobPurger interface {
 
 type CleanerConfig struct {
 	StreamsDir string
+	UploadDir  string // optionnel : si renseigné, le MP4 d'origine {id}.mp4 est aussi mis à la corbeille
 	Interval   time.Duration
 	Retention  time.Duration // âge minimum d'un job DONE avant purge (>= MinRetention)
 	DryRun     bool          // true : log et métrique seulement, rien n'est supprimé
@@ -48,7 +53,7 @@ type CleanerConfig struct {
 	TrashTTL   time.Duration // durée de conservation dans la corbeille avant suppression définitive
 }
 
-// Cleaner purge les anciens jobs DONE : répertoire HLS déplacé dans une corbeille,
+// Cleaner purge les anciens jobs DONE : répertoire HLS (et MP4 d'origine) déplacés dans une corbeille,
 // puis ligne supprimée en base. Un verrou (Redis) évite que deux instances purgent en même temps.
 type Cleaner struct {
 	repo    JobPurger
@@ -192,6 +197,11 @@ func (c *Cleaner) purgeJob(ctx context.Context, log *logrus.Logger, id int64) bo
 		entry.WithError(err).Error("cleanup_trash_failed")
 		return false
 	}
+	if err := c.moveUploadToTrash(id); err != nil {
+		c.metrics.CleanerError()
+		entry.WithError(err).Error("cleanup_upload_trash_failed")
+		return false
+	}
 
 	deleted, err := c.repo.DeleteDoneJob(ctx, id)
 	if err != nil {
@@ -225,9 +235,44 @@ func (c *Cleaner) moveToTrash(id int64) error {
 	return os.Rename(src, dst) // même système de fichiers : instantané et atomique
 }
 
-// purgeTrash supprime définitivement les entrées plus vieilles que TrashTTL.
+// moveUploadToTrash met le MP4 d'origine (uploads/{id}.mp4) dans uploads/.trash/{id}-{ns}.mp4.del.
+// Absent (déjà supprimé par video_segmenter, par exemple) : rien à faire.
+func (c *Cleaner) moveUploadToTrash(id int64) error {
+	if c.cfg.UploadDir == "" {
+		return nil
+	}
+	src := filepath.Join(c.cfg.UploadDir, fmt.Sprintf("%d.mp4", id))
+
+	info, err := os.Lstat(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// ni lien symbolique, ni répertoire : on ne touche qu'à un vrai fichier
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", src)
+	}
+
+	trash := filepath.Join(c.cfg.UploadDir, trashDirName)
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		return err
+	}
+	dst := filepath.Join(trash, fmt.Sprintf("%d-%d.mp4.del", id, c.now().UnixNano()))
+	return os.Rename(src, dst)
+}
+
+// purgeTrash supprime définitivement les entrées plus vieilles que TrashTTL (flux et uploads).
 func (c *Cleaner) purgeTrash(log *logrus.Logger) {
-	trash := filepath.Join(c.cfg.StreamsDir, trashDirName)
+	c.purgeTrashDir(log, filepath.Join(c.cfg.StreamsDir, trashDirName), true, trashEntry)
+	if c.cfg.UploadDir != "" {
+		c.purgeTrashDir(log, filepath.Join(c.cfg.UploadDir, trashDirName), false, uploadTrashEntry)
+	}
+}
+
+// purgeTrashDir : wantDir indique si les entrées sont des répertoires (flux) ou des fichiers (uploads).
+func (c *Cleaner) purgeTrashDir(log *logrus.Logger, trash string, wantDir bool, valid *regexp.Regexp) {
 	entries, err := os.ReadDir(trash)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -237,10 +282,13 @@ func (c *Cleaner) purgeTrash(log *logrus.Logger) {
 	}
 
 	for _, e := range entries {
-		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || !trashEntry.MatchString(e.Name()) {
+		if e.Type()&os.ModeSymlink != 0 || !valid.MatchString(e.Name()) {
 			continue
 		}
-		_, ts, _ := strings.Cut(e.Name(), "-")
+		if wantDir != e.IsDir() {
+			continue
+		}
+		_, ts, _ := strings.Cut(strings.TrimSuffix(e.Name(), ".mp4.del"), "-")
 		nanos, err := strconv.ParseInt(ts, 10, 64)
 		if err != nil {
 			continue

@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"video-orchestrator/internal/domain"
 	"video-orchestrator/internal/interfaces"
@@ -25,6 +27,13 @@ var (
 	testRepo       *mockRepoHTTP
 	testHTTP       *interfaces.HTTPServer
 )
+
+// début d'un vrai MP4 : taille (4 octets) + "ftyp" + marque "isom"
+func mp4Header() []byte {
+	return []byte{0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}
+}
+
+func mp4Content(body string) []byte { return append(mp4Header(), body...) }
 
 func TestMain(m *testing.M) {
 	testUploadDir, _ = os.MkdirTemp("", "upload-*")
@@ -52,7 +61,7 @@ func TestHandleUpload_TooLarge_Returns413(t *testing.T) {
 		testRepo.createJobFn = defaultRepoHTTP().createJobFn
 	})
 
-	body, contentType := multipartBody(t, "big.mp4", bytes.Repeat([]byte("x"), 4096))
+	body, contentType := multipartBody(t, "big.mp4", append(mp4Header(), bytes.Repeat([]byte("x"), 4096)...))
 
 	resp, err := http.Post(testServer.URL+"/jobs", contentType, body)
 	if err != nil {
@@ -76,7 +85,7 @@ func TestHandleUpload_Success(t *testing.T) {
 		return domain.VideoJob{ID: 1, Filename: filename}, nil
 	}
 
-	body, contentType := multipartBody(t, "test.mp4", []byte("fake mp4 content"))
+	body, contentType := multipartBody(t, "test.mp4", mp4Content("fake mp4 content"))
 
 	resp, err := http.Post(testServer.URL+"/jobs", contentType, body)
 	if err != nil {
@@ -247,7 +256,7 @@ func TestHandleUpload_RenamesFileWithJobID(t *testing.T) {
 		return domain.VideoJob{ID: 7, Filename: filename}, nil
 	}
 
-	body, contentType := multipartBody(t, "holiday.mp4", []byte("fake mp4 content"))
+	body, contentType := multipartBody(t, "holiday.mp4", mp4Content("fake mp4 content"))
 
 	resp, err := http.Post(testServer.URL+"/jobs", contentType, body)
 	if err != nil {
@@ -276,7 +285,7 @@ func TestHandleUpload_CreateJobFails_RemovesTempFile(t *testing.T) {
 		return domain.VideoJob{}, errors.New("db down")
 	}
 
-	body, contentType := multipartBody(t, "broken.mp4", []byte("fake mp4 content"))
+	body, contentType := multipartBody(t, "broken.mp4", mp4Content("fake mp4 content"))
 
 	resp, err := http.Post(testServer.URL+"/jobs", contentType, body)
 	if err != nil {
@@ -290,4 +299,198 @@ func TestHandleUpload_CreateJobFails_RemovesTempFile(t *testing.T) {
 	if tmp, _ := filepath.Glob(filepath.Join(testUploadDir, ".tmp-*")); len(tmp) != 0 {
 		t.Errorf("temporary files left behind: %v", tmp)
 	}
+}
+
+func TestHandleUpload_NotReallyAnMP4(t *testing.T) {
+	var created atomic.Bool
+	testRepo.createJobFn = func(_ context.Context, filename string) (domain.VideoJob, error) {
+		created.Store(true)
+		return domain.VideoJob{ID: 1, Filename: filename}, nil
+	}
+	t.Cleanup(func() { testRepo.createJobFn = defaultRepoHTTP().createJobFn })
+
+	body, contentType := multipartBody(t, "fake.mp4", []byte("this is not a video at all"))
+
+	resp, err := http.Post(testServer.URL+"/jobs", contentType, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", resp.StatusCode)
+	}
+	if created.Load() {
+		t.Error("no job must be created for a file that is not an MP4")
+	}
+	if tmp, _ := filepath.Glob(filepath.Join(testUploadDir, ".tmp-*")); len(tmp) != 0 {
+		t.Errorf("temporary files left behind: %v", tmp)
+	}
+}
+
+func TestHandleServeFile_RejectsPathTraversal(t *testing.T) {
+	// fichier hors du dossier des flux, atteignable en remontant de deux niveaux
+	outside, err := os.CreateTemp(filepath.Dir(testStreamsDir), "evil-*.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside.WriteString("#EXTM3U secret")
+	outside.Close()
+	t.Cleanup(func() { os.Remove(outside.Name()) })
+
+	resp, err := http.Get(testServer.URL + "/streams/video/1/..%2f..%2f" + filepath.Base(outside.Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("path traversal served a file outside the streams dir: %q", body)
+	}
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", resp.StatusCode)
+	}
+}
+
+func TestHandleServeFile_RejectsNonNumericID(t *testing.T) {
+	resp, err := http.Get(testServer.URL + "/streams/video/abc/index.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", resp.StatusCode)
+	}
+}
+
+func newTestServer(t *testing.T, configure func(*interfaces.HTTPServer)) (*httptest.Server, *mockRepoHTTP) {
+	t.Helper()
+	repo := defaultRepoHTTP()
+	srv := interfaces.NewHTTPServer(repo, t.TempDir(), t.TempDir(), noopLogger())
+	configure(srv)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, repo
+}
+
+func TestAPIKey_RequiredOnJobsRoutes(t *testing.T) {
+	ts, _ := newTestServer(t, func(s *interfaces.HTTPServer) { s.SetAPIKey("secret") })
+
+	for _, path := range []string{"/jobs/1", "/jobs/1/download"} {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("GET %s without key: expected 401, got %d", path, resp.StatusCode)
+		}
+	}
+
+	body, contentType := multipartBody(t, "a.mp4", mp4Content("x"))
+	resp, err := http.Post(ts.URL+"/jobs", contentType, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("POST /jobs without key: expected 401, got %d", resp.StatusCode)
+	}
+}
+
+func TestAPIKey_AcceptsRightKeyRejectsWrongOne(t *testing.T) {
+	ts, _ := newTestServer(t, func(s *interfaces.HTTPServer) { s.SetAPIKey("secret") })
+
+	for key, want := range map[string]int{"secret": http.StatusOK, "wrong": http.StatusUnauthorized, "": http.StatusUnauthorized} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/jobs/1", nil)
+		if key != "" {
+			req.Header.Set("X-API-Key", key)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("key %q: expected %d, got %d", key, want, resp.StatusCode)
+		}
+	}
+}
+
+func TestAPIKey_StreamsStayPublic(t *testing.T) {
+	ts, _ := newTestServer(t, func(s *interfaces.HTTPServer) { s.SetAPIKey("secret") })
+
+	resp, err := http.Get(ts.URL + "/streams/video/1/index.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		t.Error("HLS files must not require the API key (players cannot send it)")
+	}
+}
+
+func TestAPIKey_DisabledWhenEmpty(t *testing.T) {
+	ts, _ := newTestServer(t, func(s *interfaces.HTTPServer) { s.SetAPIKey("") })
+
+	resp, err := http.Get(ts.URL + "/jobs/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("expected 200 without any key configured, got %d", resp.StatusCode)
+	}
+}
+
+func TestHandleUpload_TooManyConcurrentUploads_Returns429(t *testing.T) {
+	ts, _ := newTestServer(t, func(s *interfaces.HTTPServer) { s.SetMaxConcurrentUploads(1) })
+
+	// un premier upload qui reste ouvert : le corps n'est jamais terminé tant que release n'est pas fermé
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	release := make(chan struct{})
+	go func() {
+		part, err := mw.CreateFormFile("file", "slow.mp4")
+		if err == nil {
+			part.Write(mp4Content("start"))
+		}
+		<-release
+		mw.Close()
+		pw.Close()
+	}()
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/jobs", pr)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		close(release)
+		<-firstDone
+	})
+
+	// le premier upload peut mettre un instant à prendre son jeton : on réessaie jusqu'au 429
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		body, contentType := multipartBody(t, "second.mp4", mp4Content("x"))
+		resp, err := http.Post(ts.URL+"/jobs", contentType, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			if resp.Header.Get("Retry-After") == "" {
+				t.Error("429 must carry a Retry-After header")
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("expected a 429 while another upload is in progress")
 }

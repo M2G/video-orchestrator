@@ -55,11 +55,17 @@ func main() {
 	go watcher.Start(ctx, log)
 
 	if envBool("CLEANER_ENABLED", true, log) {
-		startCleaner(ctx, log, repo, metrics, streamsDir)
+		startCleaner(ctx, log, repo, metrics, streamsDir, uploadDir)
 	}
 
 	httpServer := interfaces.NewHTTPServer(repo, uploadDir, streamsDir, log)
 	httpServer.SetMetrics(metrics)
+	httpServer.SetMaxConcurrentUploads(envInt("MAX_CONCURRENT_UPLOADS", 4, log))
+	// API_KEY non vide : l'en-tête X-API-Key devient obligatoire sur /jobs/* (les flux HLS restent publics)
+	if key := os.Getenv("API_KEY"); key != "" {
+		httpServer.SetAPIKey(key)
+		log.Info("api_key_enabled")
+	}
 
 	// /metrics sur un port à part, non publié dans le compose : pas exposé avec l'API
 	metricsMux := http.NewServeMux()
@@ -109,7 +115,7 @@ func main() {
 
 // startCleaner purge les anciens jobs DONE. Par défaut en mode simulation (CLEANER_DRY_RUN=true) :
 // il faut passer explicitement CLEANER_DRY_RUN=false pour que quelque chose soit supprimé.
-func startCleaner(ctx context.Context, log *logrus.Logger, repo interfaces.JobPurger, metrics *interfaces.Metrics, streamsDir string) {
+func startCleaner(ctx context.Context, log *logrus.Logger, repo interfaces.JobPurger, metrics *interfaces.Metrics, streamsDir, uploadDir string) {
 	// Redis si REDIS_ADDR est défini (plusieurs instances possibles), sinon verrou en mémoire (instance unique)
 	var locker domain.Locker = lock.NewLocalLocker()
 	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
@@ -134,6 +140,7 @@ func startCleaner(ctx context.Context, log *logrus.Logger, repo interfaces.JobPu
 
 	cleaner, err := interfaces.NewCleaner(repo, locker, interfaces.CleanerConfig{
 		StreamsDir: streamsDir,
+		UploadDir:  uploadDir,
 		Interval:   envDuration("CLEANER_INTERVAL", time.Hour, log),
 		Retention:  envDuration("CLEANER_RETENTION", 7*24*time.Hour, log),
 		DryRun:     envBool("CLEANER_DRY_RUN", true, log),

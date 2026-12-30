@@ -2,7 +2,9 @@ package interfaces
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +24,19 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-const defaultMaxUploadBytes = 2 << 30 // 2GB
+const (
+	defaultMaxUploadBytes = 2 << 30 // 2GB
+
+	// uploads simultanés acceptés ; au-delà : 429
+	defaultMaxConcurrentUploads = 4
+)
+
+var (
+	// identifiant de job : chiffres uniquement
+	jobIDPattern = regexp.MustCompile(`^[0-9]+$`)
+	// nom de fichier servi : lettres, chiffres, point, tiret, underscore (jamais de "/" ni de "..")
+	safeNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+)
 
 type HTTPServer struct {
 	repo           domain.Repository
@@ -32,6 +47,31 @@ type HTTPServer struct {
 	mux            *http.ServeMux
 	maxUploadBytes int64
 	metrics        *Metrics
+	apiKey         string        // vide : API ouverte
+	uploadSlots    chan struct{} // un jeton par upload en cours
+}
+
+// SetAPIKey exige l'en-tête X-API-Key sur /jobs/*. Vide : pas d'authentification. À appeler avant Start.
+func (h *HTTPServer) SetAPIKey(key string) { h.apiKey = key }
+
+// SetMaxConcurrentUploads fixe le nombre d'uploads simultanés (au moins 1). À appeler avant Start.
+func (h *HTTPServer) SetMaxConcurrentUploads(n int) {
+	if n < 1 {
+		return
+	}
+	h.uploadSlots = make(chan struct{}, n)
+}
+
+// requireKey protège un handler par la clé d'API (comparaison en temps constant).
+func (h *HTTPServer) requireKey(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.apiKey != "" &&
+			subtle.ConstantTimeCompare([]byte(r.Header.Get("X-API-Key")), []byte(h.apiKey)) != 1 {
+			h.sendError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (h *HTTPServer) SetMaxUploadBytes(n int64) {
@@ -51,13 +91,14 @@ func NewHTTPServer(repo domain.Repository, uploadDir string, streamsDir string, 
 		streamsDir:     streamsDir,
 		log:            log,
 		maxUploadBytes: defaultMaxUploadBytes,
+		uploadSlots:    make(chan struct{}, defaultMaxConcurrentUploads),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /test", h.test)
-	mux.HandleFunc("POST /jobs", h.handleUpload)
-	mux.HandleFunc("GET /jobs/{id}", h.handleGetJob)
-	mux.HandleFunc("GET /jobs/{id}/download", h.handleDownload)
+	mux.HandleFunc("POST /jobs", h.requireKey(h.handleUpload))
+	mux.HandleFunc("GET /jobs/{id}", h.requireKey(h.handleGetJob))
+	mux.HandleFunc("GET /jobs/{id}/download", h.requireKey(h.handleDownload))
 	mux.HandleFunc("GET /streams/video/{id}/{filename}", h.handleServeFile)
 
 	h.mux = mux
@@ -90,6 +131,17 @@ func (h *HTTPServer) Stop(ctx context.Context) error {
 }
 
 func (h *HTTPServer) handleUpload(w http.ResponseWriter, r *http.Request) {
+	// limite d'uploads simultanés, avant de lire le corps : protège le disque
+	slots := h.uploadSlots
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	default:
+		w.Header().Set("Retry-After", "5")
+		h.sendError(w, http.StatusTooManyRequests, "too many concurrent uploads")
+		return
+	}
+
 	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil {
 		h.sendError(w, http.StatusBadRequest, "invalid content-type")
@@ -117,6 +169,22 @@ func (h *HTTPServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// le nom ne prouve rien : on contrôle la signature "ftyp" (octets 4 à 7 d'un MP4)
+	head := make([]byte, 12)
+	if _, err := io.ReadFull(part, head); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			h.sendError(w, http.StatusRequestEntityTooLarge, "file too large (max 2GB)")
+			return
+		}
+		h.sendError(w, http.StatusBadRequest, "file is not a valid MP4")
+		return
+	}
+	if string(head[4:8]) != "ftyp" {
+		h.sendError(w, http.StatusBadRequest, "file is not a valid MP4")
+		return
+	}
+
 	// écriture dans un fichier temporaire : le préfixe "." et l'extension
 	// .tmp-... empêchent video_segmenter de le prendre pendant l'upload
 	tempPath := filepath.Join(h.uploadDir, fmt.Sprintf(".tmp-%d.part", time.Now().UnixNano()))
@@ -126,7 +194,7 @@ func (h *HTTPServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := io.Copy(f, part); err != nil {
+	if _, err := io.Copy(f, io.MultiReader(bytes.NewReader(head), part)); err != nil {
 		f.Close()
 		os.Remove(tempPath)
 
@@ -272,7 +340,22 @@ func (h *HTTPServer) handleServeFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// id et nom viennent de l'URL : {filename} peut contenir "../" une fois décodé (%2f)
+	if !jobIDPattern.MatchString(id) {
+		h.sendError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	if !safeNamePattern.MatchString(filename) {
+		h.sendError(w, http.StatusBadRequest, "invalid filename")
+		return
+	}
+
 	filePath := filepath.Join(h.streamsDir, id, filename)
+	root := filepath.Clean(h.streamsDir) + string(os.PathSeparator)
+	if !strings.HasPrefix(filepath.Clean(filePath), root) {
+		h.sendError(w, http.StatusNotFound, "file not found")
+		return
+	}
 	w.Header().Set("Cache-Control", "public, max-age=31536000")
 	http.ServeFile(w, r, filePath)
 }

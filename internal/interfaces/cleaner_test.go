@@ -265,6 +265,123 @@ func TestCleaner_PurgesOnlyExpiredTrashEntries(t *testing.T) {
 	}
 }
 
+func cleanerMkUploads(t *testing.T, root string, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if err := os.WriteFile(filepath.Join(root, id+".mp4"), []byte("video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCleaner_MovesOriginalUploadToTrash(t *testing.T) {
+	streams := t.TempDir()
+	uploads := t.TempDir()
+	cleanerMkJobDirs(t, streams, "1", "2")
+	cleanerMkUploads(t, uploads, "1", "2")
+	repo := &cleanerFakePurger{oldIDs: []int64{1}, eligible: 1, total: 2}
+	cfg := cleanerTestCfg(streams, false)
+	cfg.UploadDir = uploads
+
+	cleanerBuild(t, repo, &cleanerFakeLocker{}, cfg).RunOnce(context.Background(), noopLogger())
+
+	if cleanerPathExists(filepath.Join(uploads, "1.mp4")) {
+		t.Error("the original of the purged job must leave the uploads dir")
+	}
+	if !cleanerPathExists(filepath.Join(uploads, "2.mp4")) {
+		t.Error("the original of another job must be kept")
+	}
+	trash, err := os.ReadDir(filepath.Join(uploads, ".trash"))
+	if err != nil || len(trash) != 1 {
+		t.Fatalf("expected 1 entry in the uploads trash, got %v (err=%v)", trash, err)
+	}
+	if got := trash[0].Name(); filepath.Ext(got) != ".del" {
+		t.Errorf("trashed upload must not keep a playable .mp4 name, got %s", got)
+	}
+}
+
+func TestCleaner_MissingOriginalUploadIsFine(t *testing.T) {
+	streams := t.TempDir()
+	uploads := t.TempDir() // video_segmenter a déjà supprimé le MP4
+	cleanerMkJobDirs(t, streams, "1")
+	repo := &cleanerFakePurger{oldIDs: []int64{1}, eligible: 1, total: 1}
+	cfg := cleanerTestCfg(streams, false)
+	cfg.UploadDir = uploads
+
+	cleanerBuild(t, repo, &cleanerFakeLocker{}, cfg).RunOnce(context.Background(), noopLogger())
+
+	if len(repo.deleted) != 1 {
+		t.Errorf("job must be deleted even without an original upload, got %v", repo.deleted)
+	}
+}
+
+func TestCleaner_DryRunKeepsOriginalUpload(t *testing.T) {
+	streams := t.TempDir()
+	uploads := t.TempDir()
+	cleanerMkUploads(t, uploads, "1")
+	repo := &cleanerFakePurger{oldIDs: []int64{1}, eligible: 1, total: 1}
+	cfg := cleanerTestCfg(streams, true)
+	cfg.UploadDir = uploads
+
+	cleanerBuild(t, repo, &cleanerFakeLocker{}, cfg).RunOnce(context.Background(), noopLogger())
+
+	if !cleanerPathExists(filepath.Join(uploads, "1.mp4")) || cleanerPathExists(filepath.Join(uploads, ".trash")) {
+		t.Error("dry-run must not touch the uploads")
+	}
+}
+
+func TestCleaner_NeverFollowsUploadSymlink(t *testing.T) {
+	streams := t.TempDir()
+	uploads := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "precious.mp4")
+	if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(uploads, "1.mp4")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	repo := &cleanerFakePurger{oldIDs: []int64{1}, eligible: 1, total: 1}
+	cfg := cleanerTestCfg(streams, false)
+	cfg.UploadDir = uploads
+
+	cleanerBuild(t, repo, &cleanerFakeLocker{}, cfg).RunOnce(context.Background(), noopLogger())
+
+	if !cleanerPathExists(outside) {
+		t.Fatal("the target of a symlink must never be touched")
+	}
+	if len(repo.deleted) != 0 {
+		t.Errorf("job must be kept when its upload is unexpected, got %v", repo.deleted)
+	}
+}
+
+func TestCleaner_PurgesOnlyExpiredUploadTrashEntries(t *testing.T) {
+	streams := t.TempDir()
+	uploads := t.TempDir()
+	trash := filepath.Join(uploads, ".trash")
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(trash, "5-1.mp4.del")
+	fresh := filepath.Join(trash, fmt.Sprintf("6-%d.mp4.del", time.Now().UnixNano()))
+	foreign := filepath.Join(trash, "keep-me.mp4")
+	for _, p := range []string{old, fresh, foreign} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := cleanerTestCfg(streams, false)
+	cfg.UploadDir = uploads
+
+	cleanerBuild(t, &cleanerFakePurger{}, &cleanerFakeLocker{}, cfg).RunOnce(context.Background(), noopLogger())
+
+	if cleanerPathExists(old) {
+		t.Error("expired upload in the trash must be removed")
+	}
+	if !cleanerPathExists(fresh) || !cleanerPathExists(foreign) {
+		t.Error("recent or foreign entries must be kept")
+	}
+}
+
 func TestNewCleaner_RejectsUnsafeConfig(t *testing.T) {
 	good := cleanerTestCfg(t.TempDir(), true)
 

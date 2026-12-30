@@ -57,7 +57,7 @@ services:
       timeout: 5s
       retries: 5
   redis:
-    image: redis:alpine
+    image: redis:7.0.11-alpine
     container_name: video_redis
     ports:
       - ${HOST_PORT_REDIS}:${CONTAINER_PORT_REDIS}
@@ -72,7 +72,7 @@ services:
   # --- monitoring (optionnel) : docker compose --profile monitoring up -d
   # ports liés à 127.0.0.1 : Prometheus n'a pas d'authentification
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.17.0
     container_name: video_prometheus
     profiles: ["monitoring"]
     restart: unless-stopped
@@ -89,7 +89,7 @@ services:
       - api
 
   grafana:
-    image: grafana/grafana-oss:latest
+    image: grafana/grafana-oss:13.0.2
     container_name: video_grafana
     profiles: ["monitoring"]
     restart: unless-stopped
@@ -106,7 +106,7 @@ services:
       - prometheus
 
   redis_exporter:
-    image: oliver006/redis_exporter:alpine
+    image: oliver006/redis_exporter:v1.100.0-alpine
     container_name: video_redis_exporter
     profiles: ["monitoring"]
     restart: unless-stopped
@@ -117,7 +117,7 @@ services:
         condition: service_healthy
 
   postgres_exporter:
-    image: prometheuscommunity/postgres-exporter:latest
+    image: prometheuscommunity/postgres-exporter:v0.21.1
     container_name: video_postgres_exporter
     profiles: ["monitoring"]
     restart: unless-stopped
