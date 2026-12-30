@@ -86,8 +86,21 @@ SET status    = 'PENDING',
 WHERE status = 'PROCESSING'
   AND locked_at < now() - interval '10 minutes';
 
--- name: DeleteOldDoneJobs :many
-DELETE FROM video_jobs
+-- name: ListOldDone :many
+SELECT id
+FROM video_jobs
 WHERE status = 'DONE'
-  AND updated_at < now() - (sqlc.arg(retention_days)::int * interval '1 day')
-    RETURNING id;
+  AND updated_at < now() - (sqlc.arg(retention_hours)::int * interval '1 hour')
+ORDER BY updated_at
+LIMIT sqlc.arg(max_rows)::int;
+
+-- name: CountOldDone :one
+SELECT COUNT(*)
+FROM video_jobs
+WHERE status = 'DONE'
+  AND updated_at < now() - (sqlc.arg(retention_hours)::int * interval '1 hour');
+
+-- name: DeleteDoneJob :execrows
+DELETE FROM video_jobs
+WHERE id = $1
+  AND status = 'DONE';

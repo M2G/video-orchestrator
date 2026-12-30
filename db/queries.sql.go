@@ -42,6 +42,20 @@ func (q *Queries) CountByStatus(ctx context.Context) ([]CountByStatusRow, error)
 	return items, nil
 }
 
+const countOldDone = `-- name: CountOldDone :one
+SELECT COUNT(*)
+FROM video_jobs
+WHERE status = 'DONE'
+  AND updated_at < now() - ($1::int * interval '1 hour')
+`
+
+func (q *Queries) CountOldDone(ctx context.Context, retentionHours int32) (int64, error) {
+	row := q.db.QueryRow(ctx, countOldDone, retentionHours)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createJob = `-- name: CreateJob :one
 INSERT INTO video_jobs (
     filename
@@ -68,31 +82,18 @@ func (q *Queries) CreateJob(ctx context.Context, filename string) (VideoJob, err
 	return i, err
 }
 
-const deleteOldDoneJobs = `-- name: DeleteOldDoneJobs :many
+const deleteDoneJob = `-- name: DeleteDoneJob :execrows
 DELETE FROM video_jobs
-WHERE status = 'DONE'
-  AND updated_at < now() - ($1::int * interval '1 day')
-    RETURNING id
+WHERE id = $1
+  AND status = 'DONE'
 `
 
-func (q *Queries) DeleteOldDoneJobs(ctx context.Context, retentionDays int32) ([]int64, error) {
-	rows, err := q.db.Query(ctx, deleteOldDoneJobs, retentionDays)
+func (q *Queries) DeleteDoneJob(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteDoneJob, id)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	defer rows.Close()
-	var items []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		items = append(items, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return result.RowsAffected(), nil
 }
 
 const getJobByID = `-- name: GetJobByID :one
@@ -129,6 +130,40 @@ func (q *Queries) JobExists(ctx context.Context, id int64) (bool, error) {
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
+}
+
+const listOldDone = `-- name: ListOldDone :many
+SELECT id
+FROM video_jobs
+WHERE status = 'DONE'
+  AND updated_at < now() - ($1::int * interval '1 hour')
+ORDER BY updated_at
+LIMIT $2::int
+`
+
+type ListOldDoneParams struct {
+	RetentionHours int32
+	MaxRows        int32
+}
+
+func (q *Queries) ListOldDone(ctx context.Context, arg ListOldDoneParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listOldDone, arg.RetentionHours, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listStalePending = `-- name: ListStalePending :many

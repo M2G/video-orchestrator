@@ -115,7 +115,7 @@ func TestGetJobByID_NotFound(t *testing.T) {
 	}
 }
 
-func TestDeleteDoneOlderThan(t *testing.T) {
+func TestOldDone_ListCountDelete(t *testing.T) {
 	repo := setupDB(t)
 	ctx := context.Background()
 
@@ -131,27 +131,47 @@ func TestDeleteDoneOlderThan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ids, err := repo.DeleteDoneOlderThan(ctx, 7)
+	// Un job terminé à l'instant n'est pas éligible avec 7 jours de rétention.
+	ids, err := repo.ListOldDone(ctx, 168, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if slices.Contains(ids, done.ID) {
-		t.Error("a job done just now must not be purged with a 7 day retention")
+		t.Error("a job done just now must not be listed with a 168h retention")
 	}
 
-	ids, err = repo.DeleteDoneOlderThan(ctx, 0)
+	// Avec 0 h, il l'est ; le job PENDING jamais.
+	ids, err = repo.ListOldDone(ctx, 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(ids, done.ID) {
-		t.Error("expected the done job to be purged with a 0 day retention")
+		t.Error("expected the done job to be listed with a 0h retention")
 	}
 	if slices.Contains(ids, pending.ID) {
-		t.Error("a pending job must never be purged")
+		t.Error("a pending job must never be listed")
 	}
 
+	n, err := repo.CountOldDone(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < 1 {
+		t.Errorf("expected at least 1 old done job, got %d", n)
+	}
+
+	// DeleteDoneJob refuse un job non DONE.
+	deleted, err := repo.DeleteDoneJob(ctx, pending.ID)
+	if err != nil || deleted {
+		t.Errorf("pending job must not be deleted (deleted=%v, err=%v)", deleted, err)
+	}
 	exists, err := repo.Exists(ctx, pending.ID)
 	if err != nil || !exists {
 		t.Errorf("pending job must still exist (exists=%v, err=%v)", exists, err)
+	}
+
+	deleted, err = repo.DeleteDoneJob(ctx, done.ID)
+	if err != nil || !deleted {
+		t.Errorf("done job must be deleted (deleted=%v, err=%v)", deleted, err)
 	}
 }

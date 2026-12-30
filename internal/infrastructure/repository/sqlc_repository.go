@@ -67,12 +67,32 @@ func (r *SQLCRepository) GetJobByID(ctx context.Context, id int64) (domain.Video
 	}, nil
 }
 
-func (r *SQLCRepository) DeleteDoneOlderThan(ctx context.Context, days int) ([]int64, error) {
-	ids, err := r.q.DeleteOldDoneJobs(ctx, int32(days))
+func (r *SQLCRepository) ListOldDone(ctx context.Context, retentionHours, limit int) ([]int64, error) {
+	ids, err := r.q.ListOldDone(ctx, db.ListOldDoneParams{
+		RetentionHours: int32(retentionHours),
+		MaxRows:        int32(limit),
+	})
 	if err != nil {
-		return nil, fmt.Errorf("delete old done jobs: %w", err)
+		return nil, fmt.Errorf("list old done jobs: %w", err)
 	}
 	return ids, nil
+}
+
+func (r *SQLCRepository) CountOldDone(ctx context.Context, retentionHours int) (int64, error) {
+	n, err := r.q.CountOldDone(ctx, int32(retentionHours))
+	if err != nil {
+		return 0, fmt.Errorf("count old done jobs: %w", err)
+	}
+	return n, nil
+}
+
+// DeleteDoneJob ne supprime qu'un job DONE ; renvoie false si rien n'a été supprimé.
+func (r *SQLCRepository) DeleteDoneJob(ctx context.Context, id int64) (bool, error) {
+	n, err := r.q.DeleteDoneJob(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("delete done job %d: %w", id, err)
+	}
+	return n > 0, nil
 }
 
 func (r *SQLCRepository) CountByStatus(ctx context.Context) (map[string]int64, error) {

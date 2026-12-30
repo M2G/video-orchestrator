@@ -36,3 +36,22 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "Le pool PostgreSQL est saturé : des requêtes attendent une connexion"
+
+      - alert: CleanerBlocked
+        expr: increase(video_cleaner_blocked_total[1h]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Le cleaner s'est arrêté : trop de jobs éligibles à la purge (règle de rétention à vérifier)"
+
+      - alert: CleanerErrors
+        expr: increase(video_cleaner_errors_total[1h]) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Le cleaner rencontre des erreurs (Redis, base ou fichiers)"
+
+      - alert: CleanerMassDeletion
+        expr: increase(video_cleaner_deleted_total[1h]) > 100
+        labels: {severity: critical}
+        annotations:
+          summary: "Plus de 100 jobs purgés en 1 h : vérifier la rétention (corbeille disponible 24 h)"

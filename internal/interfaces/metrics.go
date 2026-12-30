@@ -31,6 +31,12 @@ type Metrics struct {
 	inFlight      prometheus.Gauge
 	jobsCreated   prometheus.Counter
 	jobsCompleted prometheus.Counter
+
+	cleanerDeleted     prometheus.Counter
+	cleanerWouldDelete prometheus.Counter
+	cleanerErrors      prometheus.Counter
+	cleanerBlocked     prometheus.Counter
+	cleanerDryRun      prometheus.Gauge
 }
 
 func NewMetrics(counter JobCounter) *Metrics {
@@ -60,6 +66,26 @@ func NewMetrics(counter JobCounter) *Metrics {
 		jobsCompleted: f.NewCounter(prometheus.CounterOpts{
 			Name: "video_jobs_completed_total",
 			Help: "Jobs marked DONE by the watcher.",
+		}),
+		cleanerDeleted: f.NewCounter(prometheus.CounterOpts{
+			Name: "video_cleaner_deleted_total",
+			Help: "Old DONE jobs purged by the cleaner.",
+		}),
+		cleanerWouldDelete: f.NewCounter(prometheus.CounterOpts{
+			Name: "video_cleaner_would_delete_total",
+			Help: "Jobs the cleaner would have purged (dry-run mode).",
+		}),
+		cleanerErrors: f.NewCounter(prometheus.CounterOpts{
+			Name: "video_cleaner_errors_total",
+			Help: "Errors met by the cleaner.",
+		}),
+		cleanerBlocked: f.NewCounter(prometheus.CounterOpts{
+			Name: "video_cleaner_blocked_total",
+			Help: "Cleaner runs aborted because too many jobs were eligible.",
+		}),
+		cleanerDryRun: f.NewGauge(prometheus.GaugeOpts{
+			Name: "video_cleaner_dry_run",
+			Help: "1 when the cleaner runs in dry-run mode.",
 		}),
 	}
 
@@ -100,6 +126,41 @@ func (m *Metrics) JobCompleted() {
 	if m != nil {
 		m.jobsCompleted.Inc()
 	}
+}
+
+func (m *Metrics) CleanerDeleted(n int) {
+	if m != nil {
+		m.cleanerDeleted.Add(float64(n))
+	}
+}
+
+func (m *Metrics) CleanerWouldDelete(n int) {
+	if m != nil {
+		m.cleanerWouldDelete.Add(float64(n))
+	}
+}
+
+func (m *Metrics) CleanerError() {
+	if m != nil {
+		m.cleanerErrors.Inc()
+	}
+}
+
+func (m *Metrics) CleanerBlocked() {
+	if m != nil {
+		m.cleanerBlocked.Inc()
+	}
+}
+
+func (m *Metrics) SetCleanerDryRun(dry bool) {
+	if m == nil {
+		return
+	}
+	v := 0.0
+	if dry {
+		v = 1
+	}
+	m.cleanerDryRun.Set(v)
 }
 
 // Handler sert /metrics. ContinueOnError : si la base ne répond pas, les autres métriques restent servies.

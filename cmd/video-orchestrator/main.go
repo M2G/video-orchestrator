@@ -9,12 +9,15 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+	"video-orchestrator/internal/domain"
+	"video-orchestrator/internal/infrastructure/lock"
 	"video-orchestrator/internal/infrastructure/logger"
 	"video-orchestrator/internal/infrastructure/repository"
 	"video-orchestrator/internal/interfaces"
 
 	"video-orchestrator/internal/infrastructure/db"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 )
 
@@ -50,6 +53,10 @@ func main() {
 	watcher := interfaces.NewWatcher(streamsDir, repo)
 	watcher.SetMetrics(metrics)
 	go watcher.Start(ctx, log)
+
+	if envBool("CLEANER_ENABLED", true, log) {
+		startCleaner(ctx, log, repo, metrics, streamsDir)
+	}
 
 	httpServer := interfaces.NewHTTPServer(repo, uploadDir, streamsDir, log)
 	httpServer.SetMetrics(metrics)
@@ -100,6 +107,47 @@ func main() {
 	}
 }
 
+// startCleaner purge les anciens jobs DONE. Par défaut en mode simulation (CLEANER_DRY_RUN=true) :
+// il faut passer explicitement CLEANER_DRY_RUN=false pour que quelque chose soit supprimé.
+func startCleaner(ctx context.Context, log *logrus.Logger, repo interfaces.JobPurger, metrics *interfaces.Metrics, streamsDir string) {
+	// Redis si REDIS_ADDR est défini (plusieurs instances possibles), sinon verrou en mémoire (instance unique)
+	var locker domain.Locker = lock.NewLocalLocker()
+	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
+		rdb := redis.NewClient(&redis.Options{Addr: addr})
+		go func() {
+			<-ctx.Done()
+			_ = rdb.Close()
+		}()
+
+		pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		if err := rdb.Ping(pingCtx).Err(); err != nil {
+			// pas fatal : sans verrou le cleaner ne supprime rien (échec fermé), et réessaie à chaque passage
+			log.WithError(err).WithField("addr", addr).Warn("redis_unreachable")
+		}
+		cancel()
+
+		locker = lock.NewRedisLocker(rdb)
+		log.WithField("addr", addr).Info("cleaner_lock_redis")
+	} else {
+		log.Info("cleaner_lock_local")
+	}
+
+	cleaner, err := interfaces.NewCleaner(repo, locker, interfaces.CleanerConfig{
+		StreamsDir: streamsDir,
+		Interval:   envDuration("CLEANER_INTERVAL", time.Hour, log),
+		Retention:  envDuration("CLEANER_RETENTION", 7*24*time.Hour, log),
+		DryRun:     envBool("CLEANER_DRY_RUN", true, log),
+		MaxPerRun:  envInt("CLEANER_MAX_PER_RUN", 50, log),
+		MaxRatio:   envFloat("CLEANER_MAX_RATIO", 0.5, log),
+		TrashTTL:   envDuration("CLEANER_TRASH_TTL", 24*time.Hour, log),
+	})
+	if err != nil {
+		log.WithError(err).Fatal("invalid cleaner config")
+	}
+	cleaner.SetMetrics(metrics)
+	go cleaner.Start(ctx, log)
+}
+
 func requireEnv(key string, log *logrus.Logger) string {
 	val := os.Getenv(key)
 	if val == "" {
@@ -130,6 +178,30 @@ func envDuration(key string, fallback time.Duration, log *logrus.Logger) time.Du
 		log.WithField("key", key).WithField("value", v).Fatal("invalid duration env var")
 	}
 	return d
+}
+
+func envBool(key string, fallback bool, log *logrus.Logger) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		log.WithField("key", key).WithField("value", v).Fatal("invalid boolean env var")
+	}
+	return b
+}
+
+func envFloat(key string, fallback float64, log *logrus.Logger) float64 {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f <= 0 {
+		log.WithField("key", key).WithField("value", v).Fatal("invalid number env var")
+	}
+	return f
 }
 
 func getEnv(key, fallback string) string {

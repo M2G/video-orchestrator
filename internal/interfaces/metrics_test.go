@@ -83,3 +83,30 @@ func TestMetrics_JobCounters_NilSafe(t *testing.T) {
 		t.Errorf("created counter not incremented:\n%s", body)
 	}
 }
+
+func TestMetrics_CleanerMetrics(t *testing.T) {
+	var nilMetrics *interfaces.Metrics
+	nilMetrics.CleanerDeleted(1) // ne doit pas paniquer
+	nilMetrics.CleanerWouldDelete(1)
+	nilMetrics.CleanerError()
+	nilMetrics.CleanerBlocked()
+	nilMetrics.SetCleanerDryRun(true)
+
+	m := interfaces.NewMetrics(nil)
+	m.SetCleanerDryRun(true)
+	m.CleanerWouldDelete(3)
+	m.CleanerDeleted(2)
+	m.CleanerBlocked()
+
+	_, body := scrape(t, m)
+	for _, want := range []string{
+		"video_cleaner_dry_run 1",
+		"video_cleaner_would_delete_total 3",
+		"video_cleaner_deleted_total 2",
+		"video_cleaner_blocked_total 1",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q in metrics:\n%s", want, body)
+		}
+	}
+}
