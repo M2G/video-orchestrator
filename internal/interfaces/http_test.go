@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -445,52 +445,66 @@ func TestAPIKey_DisabledWhenEmpty(t *testing.T) {
 	}
 }
 
-func TestHandleUpload_TooManyConcurrentUploads_Returns429(t *testing.T) {
-	ts, _ := newTestServer(t, func(s *interfaces.HTTPServer) { s.SetMaxConcurrentUploads(1) })
+// openSlowUpload ouvre une connexion brute qui envoie les en-têtes et le début d'un MP4,
+// puis s'arrête : le handler reste bloqué dans la copie du fichier, son jeton est pris.
+func openSlowUpload(t *testing.T, ts *httptest.Server) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
 
-	// un premier upload qui reste ouvert : le corps n'est jamais terminé tant que release n'est pas fermé
-	pr, pw := io.Pipe()
-	mw := multipart.NewWriter(pw)
-	release := make(chan struct{})
-	go func() {
-		part, err := mw.CreateFormFile("file", "slow.mp4")
-		if err == nil {
-			part.Write(mp4Content("start"))
-		}
-		<-release
-		mw.Close()
-		pw.Close()
-	}()
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/jobs", pr)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	firstDone := make(chan struct{})
-	go func() {
-		defer close(firstDone)
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			resp.Body.Close()
-		}
-	}()
-	t.Cleanup(func() {
-		close(release)
-		<-firstDone
-	})
+	const boundary = "slowboundary"
+	head := "--" + boundary + "\r\n" +
+		"Content-Disposition: form-data; name=\"file\"; filename=\"slow.mp4\"\r\n" +
+		"Content-Type: application/octet-stream\r\n\r\n"
+	start := append([]byte(head), mp4Content("start")...)
+	request := "POST /jobs HTTP/1.1\r\n" +
+		"Host: test\r\n" +
+		"Content-Type: multipart/form-data; boundary=" + boundary + "\r\n" +
+		fmt.Sprintf("Content-Length: %d\r\n\r\n", len(start)+1000)
+	if _, err := conn.Write(append([]byte(request), start...)); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
 
-	// le premier upload peut mettre un instant à prendre son jeton : on réessaie jusqu'au 429
-	deadline := time.Now().Add(3 * time.Second)
+// waitForTempFile attend que le handler ait créé son fichier temporaire : preuve qu'il tient son jeton.
+func waitForTempFile(t *testing.T, conn net.Conn, uploadDir string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		body, contentType := multipartBody(t, "second.mp4", mp4Content("x"))
-		resp, err := http.Post(ts.URL+"/jobs", contentType, body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusTooManyRequests {
-			if resp.Header.Get("Retry-After") == "" {
-				t.Error("429 must carry a Retry-After header")
-			}
+		if files, _ := filepath.Glob(filepath.Join(uploadDir, ".tmp-*.part")); len(files) > 0 {
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("expected a 429 while another upload is in progress")
+	buf := make([]byte, 512)
+	conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	n, _ := conn.Read(buf)
+	t.Fatalf("the first upload never started; server replied: %q", buf[:n])
+}
+
+func TestHandleUpload_TooManyConcurrentUploads_Returns429(t *testing.T) {
+	uploadDir := t.TempDir()
+	srv := interfaces.NewHTTPServer(defaultRepoHTTP(), uploadDir, t.TempDir(), noopLogger())
+	srv.SetMaxConcurrentUploads(1)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	waitForTempFile(t, openSlowUpload(t, ts), uploadDir)
+
+	body, contentType := multipartBody(t, "second.mp4", mp4Content("x"))
+	resp, err := ts.Client().Post(ts.URL+"/jobs", contentType, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 while another upload is in progress, got %d", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Error("429 must carry a Retry-After header")
+	}
 }

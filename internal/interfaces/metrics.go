@@ -43,51 +43,10 @@ func NewMetrics(counter JobCounter) *Metrics {
 	reg := prometheus.NewRegistry()
 	f := promauto.With(reg)
 
-	m := &Metrics{
-		registry: reg,
-		requests: f.NewCounterVec(prometheus.CounterOpts{
-			Name: "http_requests_total",
-			Help: "HTTP requests by method, route pattern and status code.",
-		}, []string{"method", "route", "code"}),
-		duration: f.NewHistogramVec(prometheus.HistogramOpts{
-			Name: "http_request_duration_seconds",
-			Help: "HTTP request duration (uploads and downloads included).",
-			// peu de buckets : uploads/téléchargements de plusieurs Go => durées longues
-			Buckets: []float64{0.005, 0.025, 0.1, 0.5, 1, 5, 30, 120},
-		}, []string{"method", "route"}),
-		inFlight: f.NewGauge(prometheus.GaugeOpts{
-			Name: "http_requests_in_flight",
-			Help: "HTTP requests currently being served.",
-		}),
-		jobsCreated: f.NewCounter(prometheus.CounterOpts{
-			Name: "video_jobs_created_total",
-			Help: "Jobs created by uploads.",
-		}),
-		jobsCompleted: f.NewCounter(prometheus.CounterOpts{
-			Name: "video_jobs_completed_total",
-			Help: "Jobs marked DONE by the watcher.",
-		}),
-		cleanerDeleted: f.NewCounter(prometheus.CounterOpts{
-			Name: "video_cleaner_deleted_total",
-			Help: "Old DONE jobs purged by the cleaner.",
-		}),
-		cleanerWouldDelete: f.NewCounter(prometheus.CounterOpts{
-			Name: "video_cleaner_would_delete_total",
-			Help: "Jobs the cleaner would have purged (dry-run mode).",
-		}),
-		cleanerErrors: f.NewCounter(prometheus.CounterOpts{
-			Name: "video_cleaner_errors_total",
-			Help: "Errors met by the cleaner.",
-		}),
-		cleanerBlocked: f.NewCounter(prometheus.CounterOpts{
-			Name: "video_cleaner_blocked_total",
-			Help: "Cleaner runs aborted because too many jobs were eligible.",
-		}),
-		cleanerDryRun: f.NewGauge(prometheus.GaugeOpts{
-			Name: "video_cleaner_dry_run",
-			Help: "1 when the cleaner runs in dry-run mode.",
-		}),
-	}
+	m := &Metrics{registry: reg}
+	m.initHTTP(f)
+	m.initJobs(f)
+	m.initCleaner(f)
 
 	reg.MustRegister(
 		collectors.NewGoCollector(),
@@ -96,8 +55,44 @@ func NewMetrics(counter JobCounter) *Metrics {
 	if counter != nil {
 		reg.MustRegister(newJobsCollector(counter))
 	}
-
 	return m
+}
+
+func newCounter(f promauto.Factory, name, help string) prometheus.Counter {
+	return f.NewCounter(prometheus.CounterOpts{Name: name, Help: help})
+}
+
+func newGauge(f promauto.Factory, name, help string) prometheus.Gauge {
+	return f.NewGauge(prometheus.GaugeOpts{Name: name, Help: help})
+}
+
+func (m *Metrics) initHTTP(f promauto.Factory) {
+	m.requests = f.NewCounterVec(prometheus.CounterOpts{
+		Name: "http_requests_total",
+		Help: "HTTP requests by method, route pattern and status code.",
+	}, []string{"method", "route", "code"})
+	m.duration = f.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "http_request_duration_seconds",
+		Help: "HTTP request duration (uploads and downloads included).",
+		// peu de buckets : uploads/téléchargements de plusieurs Go => durées longues
+		Buckets: []float64{0.005, 0.025, 0.1, 0.5, 1, 5, 30, 120},
+	}, []string{"method", "route"})
+	m.inFlight = newGauge(f, "http_requests_in_flight", "HTTP requests currently being served.")
+}
+
+func (m *Metrics) initJobs(f promauto.Factory) {
+	m.jobsCreated = newCounter(f, "video_jobs_created_total", "Jobs created by uploads.")
+	m.jobsCompleted = newCounter(f, "video_jobs_completed_total", "Jobs marked DONE by the watcher.")
+}
+
+func (m *Metrics) initCleaner(f promauto.Factory) {
+	m.cleanerDeleted = newCounter(f, "video_cleaner_deleted_total", "Old DONE jobs purged by the cleaner.")
+	m.cleanerWouldDelete = newCounter(f, "video_cleaner_would_delete_total",
+		"Jobs the cleaner would have purged (dry-run mode).")
+	m.cleanerErrors = newCounter(f, "video_cleaner_errors_total", "Errors met by the cleaner.")
+	m.cleanerBlocked = newCounter(f, "video_cleaner_blocked_total",
+		"Cleaner runs aborted because too many jobs were eligible.")
+	m.cleanerDryRun = newGauge(f, "video_cleaner_dry_run", "1 when the cleaner runs in dry-run mode.")
 }
 
 // PoolStater : *pgxpool.Pool.
