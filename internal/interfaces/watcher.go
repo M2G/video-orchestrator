@@ -58,44 +58,53 @@ func (w *Watcher) scan(ctx context.Context, log *logrus.Logger, seen map[string]
 	}
 
 	current := make(map[string]struct{}, len(matches))
-
 	for _, match := range matches {
 		current[match] = struct{}{}
-
 		if _, already := seen[match]; already {
 			continue
 		}
 		seen[match] = struct{}{}
 
-		dir := filepath.Dir(match)
-		id, err := strconv.ParseInt(filepath.Base(dir), 10, 64)
-		if err != nil {
-			log.WithField("dir", dir).Warn("invalid_video_id")
-			continue
-		}
-
-		exists, err := w.repo.Exists(ctx, id)
-		if err != nil {
-			log.WithError(err).WithField("job_id", id).Error("exists_check_failed")
+		if !w.completePlaylist(ctx, log, match) {
 			delete(seen, match) // retry au prochain tick
-			continue
 		}
-		if !exists {
-			log.WithField("job_id", id).Warn("job_not_found")
-			continue
-		}
+	}
+	forgetMissing(seen, current)
+}
 
-		if err := w.repo.MarkDone(ctx, id); err != nil {
-			log.WithError(err).WithField("job_id", id).Error("mark_done_failed")
-			delete(seen, match) // retry au prochain tick
-			continue
-		}
-
-		w.metrics.JobCompleted()
-		log.WithField("job_id", id).Info("job_complete")
+// completePlaylist marque DONE le job d'une playlist. Retourne false si l'opération
+// doit être retentée (erreur de base) ; true si elle est traitée ou sans suite possible.
+func (w *Watcher) completePlaylist(ctx context.Context, log *logrus.Logger, playlist string) bool {
+	dir := filepath.Dir(playlist)
+	id, err := strconv.ParseInt(filepath.Base(dir), 10, 64)
+	if err != nil {
+		log.WithField("dir", dir).Warn("invalid_video_id")
+		return true
 	}
 
-	// oublie les fichiers disparus (nettoyage des anciens jobs) : la map ne grossit pas indéfiniment
+	exists, err := w.repo.Exists(ctx, id)
+	if err != nil {
+		log.WithError(err).WithField("job_id", id).Error("exists_check_failed")
+		return false
+	}
+	if !exists {
+		log.WithField("job_id", id).Warn("job_not_found")
+		return true
+	}
+
+	if err := w.repo.MarkDone(ctx, id); err != nil {
+		log.WithError(err).WithField("job_id", id).Error("mark_done_failed")
+		return false
+	}
+
+	w.metrics.JobCompleted()
+	log.WithField("job_id", id).Info("job_complete")
+	return true
+}
+
+// forgetMissing oublie les fichiers disparus (nettoyage des anciens jobs) :
+// la map ne grossit pas indéfiniment.
+func forgetMissing(seen, current map[string]struct{}) {
 	for path := range seen {
 		if _, ok := current[path]; !ok {
 			delete(seen, path)

@@ -33,6 +33,8 @@ services:
       - STABILITY_CHECK=0
       # thread de lecture séparé du thread d'écriture (2,3x plus rapide mesuré sur un fichier de 204 Mo) ; 0 pour le désactiver
       - SEGMENTER_PIPELINE=1
+      # filet de sécurité : l'API supprime les jobs après 7 jours (selon la base) ; le segmenter, qui ne regarde pas la base, attend plus longtemps
+      - RETENTION_DAYS=30
     volumes:
       - ./data/uploads:/data/uploads
       - ./data/streams:/data/streams

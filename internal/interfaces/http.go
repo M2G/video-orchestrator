@@ -130,102 +130,153 @@ func (h *HTTPServer) Stop(ctx context.Context) error {
 	return h.server.Shutdown(ctx)
 }
 
-func (h *HTTPServer) handleUpload(w http.ResponseWriter, r *http.Request) {
-	// limite d'uploads simultanés, avant de lire le corps : protège le disque
-	slots := h.uploadSlots
-	select {
-	case slots <- struct{}{}:
-		defer func() { <-slots }()
-	default:
-		w.Header().Set("Retry-After", "5")
-		h.sendError(w, http.StatusTooManyRequests, "too many concurrent uploads")
-		return
-	}
+// apiError est une erreur qui sait quel statut HTTP renvoyer.
+type apiError struct {
+	status int
+	msg    string
+}
 
+func (e *apiError) Error() string { return e.msg }
+
+var (
+	errNotMP4         = &apiError{http.StatusBadRequest, "file is not a valid MP4"}
+	errTooLarge       = &apiError{http.StatusRequestEntityTooLarge, "file too large (max 2GB)"}
+	errWriteFailed    = &apiError{http.StatusInternalServerError, "failed to write file"}
+	errTooManyUploads = &apiError{http.StatusTooManyRequests, "too many concurrent uploads"}
+)
+
+// sendAPIError répond avec le statut porté par err (500 si err n'est pas une *apiError).
+func (h *HTTPServer) sendAPIError(w http.ResponseWriter, err error) {
+	var ae *apiError
+	if !errors.As(err, &ae) {
+		ae = &apiError{http.StatusInternalServerError, "internal error"}
+	}
+	h.sendError(w, ae.status, ae.msg)
+}
+
+// mapTooLarge traduit un dépassement de MaxBytesReader en 413, sinon renvoie fallback.
+func mapTooLarge(err error, fallback *apiError) *apiError {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return errTooLarge
+	}
+	return fallback
+}
+
+// acquireUploadSlot réserve une place d'upload. Retourne la fonction qui la libère.
+// Fait avant de lire le corps : protège le disque.
+func (h *HTTPServer) acquireUploadSlot() (release func(), err error) {
+	select {
+	case h.uploadSlots <- struct{}{}:
+		return func() { <-h.uploadSlots }, nil
+	default:
+		return nil, errTooManyUploads
+	}
+}
+
+// firstPart ouvre la première partie du corps multipart.
+func (h *HTTPServer) firstPart(w http.ResponseWriter, r *http.Request) (*multipart.Part, error) {
 	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil {
-		h.sendError(w, http.StatusBadRequest, "invalid content-type")
-		return
+		return nil, &apiError{http.StatusBadRequest, "invalid content-type"}
 	}
-
 	boundary := params["boundary"]
 	if boundary == "" {
-		h.sendError(w, http.StatusBadRequest, "missing boundary")
-		return
+		return nil, &apiError{http.StatusBadRequest, "missing boundary"}
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes)
-	mr := multipart.NewReader(r.Body, boundary)
-	part, err := mr.NextPart()
+	part, err := multipart.NewReader(r.Body, boundary).NextPart()
 	if err != nil {
-		h.sendError(w, http.StatusBadRequest, "invalid multipart")
+		return nil, &apiError{http.StatusBadRequest, "invalid multipart"}
+	}
+	if !strings.HasSuffix(part.FileName(), ".mp4") {
+		part.Close()
+		return nil, &apiError{http.StatusBadRequest, "only MP4 files are accepted"}
+	}
+	return part, nil
+}
+
+// readMP4Head lit les 12 premiers octets et vérifie la signature "ftyp"
+// (octets 4 à 7 d'un MP4) : le nom du fichier ne prouve rien.
+func readMP4Head(part io.Reader) ([]byte, error) {
+	head := make([]byte, 12)
+	if _, err := io.ReadFull(part, head); err != nil {
+		return nil, mapTooLarge(err, errNotMP4)
+	}
+	if string(head[4:8]) != "ftyp" {
+		return nil, errNotMP4
+	}
+	return head, nil
+}
+
+// saveTemp écrit head puis le reste de part dans un fichier temporaire.
+// Le préfixe "." et l'extension .part empêchent video_segmenter de le prendre pendant l'upload.
+func (h *HTTPServer) saveTemp(head []byte, part io.Reader) (string, error) {
+	tempPath := filepath.Join(h.uploadDir, fmt.Sprintf(".tmp-%d.part", time.Now().UnixNano()))
+	f, err := os.Create(tempPath)
+	if err != nil {
+		return "", &apiError{http.StatusInternalServerError, "failed to create file"}
+	}
+
+	_, copyErr := io.Copy(f, io.MultiReader(bytes.NewReader(head), part))
+	closeErr := f.Close()
+	if copyErr != nil {
+		os.Remove(tempPath)
+		return "", mapTooLarge(copyErr, errWriteFailed)
+	}
+	if closeErr != nil {
+		os.Remove(tempPath)
+		return "", errWriteFailed
+	}
+	return tempPath, nil
+}
+
+// publishUpload crée le job (son ID nomme le fichier final) puis déplace le fichier temporaire.
+// video_segmenter produira alors streams/{id}/{id}.m3u8.
+func (h *HTTPServer) publishUpload(ctx context.Context, tempPath, filename string) (domain.VideoJob, error) {
+	job, err := h.repo.CreateJob(ctx, filename)
+	if err != nil {
+		os.Remove(tempPath)
+		return domain.VideoJob{}, &apiError{http.StatusInternalServerError, "failed to create job"}
+	}
+	finalPath := filepath.Join(h.uploadDir, fmt.Sprintf("%d.mp4", job.ID))
+	if err := os.Rename(tempPath, finalPath); err != nil {
+		os.Remove(tempPath)
+		return domain.VideoJob{}, &apiError{http.StatusInternalServerError, "failed to finalize upload"}
+	}
+	return job, nil
+}
+
+func (h *HTTPServer) handleUpload(w http.ResponseWriter, r *http.Request) {
+	release, err := h.acquireUploadSlot()
+	if err != nil {
+		w.Header().Set("Retry-After", "5")
+		h.sendAPIError(w, err)
+		return
+	}
+	defer release()
+
+	part, err := h.firstPart(w, r)
+	if err != nil {
+		h.sendAPIError(w, err)
 		return
 	}
 	defer part.Close()
 
-	originalFilename := part.FileName()
-	if !strings.HasSuffix(originalFilename, ".mp4") {
-		h.sendError(w, http.StatusBadRequest, "only MP4 files are accepted")
-		return
-	}
-
-	// le nom ne prouve rien : on contrôle la signature "ftyp" (octets 4 à 7 d'un MP4)
-	head := make([]byte, 12)
-	if _, err := io.ReadFull(part, head); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			h.sendError(w, http.StatusRequestEntityTooLarge, "file too large (max 2GB)")
-			return
-		}
-		h.sendError(w, http.StatusBadRequest, "file is not a valid MP4")
-		return
-	}
-	if string(head[4:8]) != "ftyp" {
-		h.sendError(w, http.StatusBadRequest, "file is not a valid MP4")
-		return
-	}
-
-	// écriture dans un fichier temporaire : le préfixe "." et l'extension
-	// .tmp-... empêchent video_segmenter de le prendre pendant l'upload
-	tempPath := filepath.Join(h.uploadDir, fmt.Sprintf(".tmp-%d.part", time.Now().UnixNano()))
-	f, err := os.Create(tempPath)
+	head, err := readMP4Head(part)
 	if err != nil {
-		h.sendError(w, http.StatusInternalServerError, "failed to create file")
+		h.sendAPIError(w, err)
 		return
 	}
-
-	if _, err := io.Copy(f, io.MultiReader(bytes.NewReader(head), part)); err != nil {
-		f.Close()
-		os.Remove(tempPath)
-
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			h.sendError(w, http.StatusRequestEntityTooLarge, "file too large (max 2GB)")
-			return
-		}
-
-		h.sendError(w, http.StatusInternalServerError, "failed to write file")
-		return
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tempPath)
-		h.sendError(w, http.StatusInternalServerError, "failed to write file")
-		return
-	}
-
-	// le job donne l'ID dont on a besoin pour nommer le fichier final
-	job, err := h.repo.CreateJob(r.Context(), originalFilename)
+	tempPath, err := h.saveTemp(head, part)
 	if err != nil {
-		os.Remove(tempPath)
-		h.sendError(w, http.StatusInternalServerError, "failed to create job")
+		h.sendAPIError(w, err)
 		return
 	}
-
-	// video_segmenter produira alors streams/{id}/{id}.m3u8
-	finalPath := filepath.Join(h.uploadDir, fmt.Sprintf("%d.mp4", job.ID))
-	if err := os.Rename(tempPath, finalPath); err != nil {
-		os.Remove(tempPath)
-		h.sendError(w, http.StatusInternalServerError, "failed to finalize upload")
+	job, err := h.publishUpload(r.Context(), tempPath, part.FileName())
+	if err != nil {
+		h.sendAPIError(w, err)
 		return
 	}
 
@@ -289,23 +340,32 @@ func (h *HTTPServer) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 
+	if err := h.writeZip(w, dir, entries); err != nil {
+		h.log.WithError(err).WithField("job_id", id).Error("zip_failed")
+	}
+}
+
+// isServedFile : mêmes types que ceux servis par handleServeFile.
+func isServedFile(entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return false
+	}
+	ext := filepath.Ext(entry.Name())
+	return ext == ".m3u8" || ext == ".ts"
+}
+
+// writeZip écrit dans w un zip des fichiers HLS de dir.
+func (h *HTTPServer) writeZip(w io.Writer, dir string, entries []os.DirEntry) error {
 	zw := zip.NewWriter(w)
 	for _, entry := range entries {
-		ext := filepath.Ext(entry.Name())
-		// memes types que ceux servis par handleServeFile
-		if entry.IsDir() || (ext != ".m3u8" && ext != ".ts") {
+		if !isServedFile(entry) {
 			continue
 		}
-
 		if err := h.addToZip(zw, filepath.Join(dir, entry.Name()), entry.Name()); err != nil {
-			h.log.WithError(err).WithField("job_id", id).Error("zip_failed")
-			return
+			return err
 		}
 	}
-
-	if err := zw.Close(); err != nil {
-		h.log.WithError(err).WithField("job_id", id).Error("zip_close_failed")
-	}
+	return zw.Close()
 }
 
 func (h *HTTPServer) addToZip(zw *zip.Writer, path, name string) error {

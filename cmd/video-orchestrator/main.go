@@ -30,7 +30,6 @@ func main() {
 	connString := requireEnv("DATABASE_URL", log)
 	uploadDir := requireEnv("UPLOAD_DIR", log)
 	streamsDir := requireEnv("STREAMS_DIR", log)
-	addr := getEnv("HTTP_ADDR", ":8181")
 
 	if err := os.MkdirAll(uploadDir, 0755); err != nil {
 		log.WithError(err).Fatal("cannot create upload dir")
@@ -43,43 +42,60 @@ func main() {
 	defer pool.Close()
 
 	repo := repository.New(pool)
-
 	metrics := interfaces.NewMetrics(repo)
 	metrics.RegisterPool(pool)
 
-	reaper := interfaces.NewReaper(repo, envDuration("PENDING_TIMEOUT", time.Hour, log), time.Minute)
-	go reaper.Start(ctx, log)
-
-	watcher := interfaces.NewWatcher(streamsDir, repo)
-	watcher.SetMetrics(metrics)
-	go watcher.Start(ctx, log)
-
-	if envBool("CLEANER_ENABLED", true, log) {
-		startCleaner(ctx, log, repo, metrics, streamsDir, uploadDir)
-	}
+	app := &app{log: log, repo: repo, metrics: metrics, streamsDir: streamsDir, uploadDir: uploadDir}
+	app.startBackgroundJobs(ctx)
 
 	httpServer := interfaces.NewHTTPServer(repo, uploadDir, streamsDir, log)
 	httpServer.SetMetrics(metrics)
+	configureHTTP(httpServer, log)
+
+	metricsServer := startMetricsServer(log, metrics)
+	go shutdownOnDone(ctx, log, httpServer, metricsServer)
+
+	log.Info("video_orchestrator_started")
+	if err := httpServer.Start(getEnv("HTTP_ADDR", ":8181")); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.WithError(err).Fatal("http_server_error")
+	}
+}
+
+// app regroupe ce que partagent les tâches de fond.
+type app struct {
+	log        *logrus.Logger
+	repo       *repository.SQLCRepository
+	metrics    *interfaces.Metrics
+	streamsDir string
+	uploadDir  string
+}
+
+// startBackgroundJobs lance le reaper, le watcher et (si activé) le cleaner.
+func (a *app) startBackgroundJobs(ctx context.Context) {
+	reaper := interfaces.NewReaper(a.repo, envDuration("PENDING_TIMEOUT", time.Hour, a.log), time.Minute)
+	go reaper.Start(ctx, a.log)
+
+	watcher := interfaces.NewWatcher(a.streamsDir, a.repo)
+	watcher.SetMetrics(a.metrics)
+	go watcher.Start(ctx, a.log)
+
+	if !envBool("CLEANER_ENABLED", true, a.log) {
+		return
+	}
+	cleaner := newCleaner(ctx, a.log, a.repo, cleanerConfigFromEnv(a.streamsDir, a.uploadDir, a.log))
+	cleaner.SetMetrics(a.metrics)
+	go cleaner.Start(ctx, a.log)
+}
+
+// configureHTTP applique les réglages optionnels de l'environnement au serveur HTTP.
+func configureHTTP(httpServer *interfaces.HTTPServer, log *logrus.Logger) {
 	httpServer.SetMaxConcurrentUploads(envInt("MAX_CONCURRENT_UPLOADS", 4, log))
+
 	// API_KEY non vide : l'en-tête X-API-Key devient obligatoire sur /jobs/* (les flux HLS restent publics)
 	if key := os.Getenv("API_KEY"); key != "" {
 		httpServer.SetAPIKey(key)
 		log.Info("api_key_enabled")
 	}
-
-	// /metrics sur un port à part, non publié dans le compose : pas exposé avec l'API
-	metricsMux := http.NewServeMux()
-	metricsMux.Handle("GET /metrics", metrics.Handler())
-	metricsServer := &http.Server{
-		Addr:              getEnv("METRICS_ADDR", ":9091"),
-		Handler:           metricsMux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-	go func() {
-		if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.WithError(err).Error("metrics_server_error")
-		}
-	}()
 
 	if v := os.Getenv("MAX_UPLOAD_BYTES"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
@@ -88,57 +104,47 @@ func main() {
 		}
 		httpServer.SetMaxUploadBytes(n)
 	}
-
-	go func() {
-		<-ctx.Done()
-		log.Info("shutting_down")
-
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer shutdownCancel()
-
-		if err := httpServer.Stop(shutdownCtx); err != nil {
-			log.WithError(err).Error("http_shutdown_error")
-		}
-		if err := metricsServer.Shutdown(shutdownCtx); err != nil {
-			log.WithError(err).Error("metrics_shutdown_error")
-		}
-
-		log.Info("shutdown_complete")
-	}()
-
-	log.Info("video_orchestrator_started")
-
-	if err := httpServer.Start(addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.WithError(err).Fatal("http_server_error")
-	}
 }
 
-// startCleaner purge les anciens jobs DONE. Par défaut en mode simulation (CLEANER_DRY_RUN=true) :
-// il faut passer explicitement CLEANER_DRY_RUN=false pour que quelque chose soit supprimé.
-func startCleaner(ctx context.Context, log *logrus.Logger, repo interfaces.JobPurger, metrics *interfaces.Metrics, streamsDir, uploadDir string) {
-	// Redis si REDIS_ADDR est défini (plusieurs instances possibles), sinon verrou en mémoire (instance unique)
-	var locker domain.Locker = lock.NewLocalLocker()
-	if addr := os.Getenv("REDIS_ADDR"); addr != "" {
-		rdb := redis.NewClient(&redis.Options{Addr: addr})
-		go func() {
-			<-ctx.Done()
-			_ = rdb.Close()
-		}()
-
-		pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		if err := rdb.Ping(pingCtx).Err(); err != nil {
-			// pas fatal : sans verrou le cleaner ne supprime rien (échec fermé), et réessaie à chaque passage
-			log.WithError(err).WithField("addr", addr).Warn("redis_unreachable")
-		}
-		cancel()
-
-		locker = lock.NewRedisLocker(rdb)
-		log.WithField("addr", addr).Info("cleaner_lock_redis")
-	} else {
-		log.Info("cleaner_lock_local")
+// startMetricsServer expose /metrics sur un port à part, non publié dans le compose :
+// pas exposé avec l'API.
+func startMetricsServer(log *logrus.Logger, metrics *interfaces.Metrics) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", metrics.Handler())
+	server := &http.Server{
+		Addr:              getEnv("METRICS_ADDR", ":9091"),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
 	}
+	go func() {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.WithError(err).Error("metrics_server_error")
+		}
+	}()
+	return server
+}
 
-	cleaner, err := interfaces.NewCleaner(repo, locker, interfaces.CleanerConfig{
+// shutdownOnDone arrête proprement les deux serveurs quand ctx est annulé.
+func shutdownOnDone(ctx context.Context, log *logrus.Logger, httpServer *interfaces.HTTPServer, metricsServer *http.Server) {
+	<-ctx.Done()
+	log.Info("shutting_down")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := httpServer.Stop(shutdownCtx); err != nil {
+		log.WithError(err).Error("http_shutdown_error")
+	}
+	if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+		log.WithError(err).Error("metrics_shutdown_error")
+	}
+	log.Info("shutdown_complete")
+}
+
+// cleanerConfigFromEnv lit les réglages du cleaner. Par défaut en mode simulation (CLEANER_DRY_RUN=true) :
+// il faut passer explicitement CLEANER_DRY_RUN=false pour que quelque chose soit supprimé.
+func cleanerConfigFromEnv(streamsDir, uploadDir string, log *logrus.Logger) interfaces.CleanerConfig {
+	return interfaces.CleanerConfig{
 		StreamsDir: streamsDir,
 		UploadDir:  uploadDir,
 		Interval:   envDuration("CLEANER_INTERVAL", time.Hour, log),
@@ -147,12 +153,40 @@ func startCleaner(ctx context.Context, log *logrus.Logger, repo interfaces.JobPu
 		MaxPerRun:  envInt("CLEANER_MAX_PER_RUN", 50, log),
 		MaxRatio:   envFloat("CLEANER_MAX_RATIO", 0.5, log),
 		TrashTTL:   envDuration("CLEANER_TRASH_TTL", 24*time.Hour, log),
-	})
+	}
+}
+
+func newCleaner(ctx context.Context, log *logrus.Logger, repo interfaces.JobPurger, cfg interfaces.CleanerConfig) *interfaces.Cleaner {
+	cleaner, err := interfaces.NewCleaner(repo, newLocker(ctx, log), cfg)
 	if err != nil {
 		log.WithError(err).Fatal("invalid cleaner config")
 	}
-	cleaner.SetMetrics(metrics)
-	go cleaner.Start(ctx, log)
+	return cleaner
+}
+
+// newLocker : Redis si REDIS_ADDR est défini (plusieurs instances possibles), sinon verrou en mémoire (instance unique).
+func newLocker(ctx context.Context, log *logrus.Logger) domain.Locker {
+	addr := os.Getenv("REDIS_ADDR")
+	if addr == "" {
+		log.Info("cleaner_lock_local")
+		return lock.NewLocalLocker()
+	}
+
+	rdb := redis.NewClient(&redis.Options{Addr: addr})
+	go func() {
+		<-ctx.Done()
+		_ = rdb.Close()
+	}()
+
+	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := rdb.Ping(pingCtx).Err(); err != nil {
+		// pas fatal : sans verrou le cleaner ne supprime rien (échec fermé), et réessaie à chaque passage
+		log.WithError(err).WithField("addr", addr).Warn("redis_unreachable")
+	}
+
+	log.WithField("addr", addr).Info("cleaner_lock_redis")
+	return lock.NewRedisLocker(rdb)
 }
 
 func requireEnv(key string, log *logrus.Logger) string {

@@ -300,6 +300,35 @@ func TestCleaner_MovesOriginalUploadToTrash(t *testing.T) {
 	}
 }
 
+func TestCleaner_MovesOriginalFromDoneSubdir(t *testing.T) {
+	streams := t.TempDir()
+	uploads := t.TempDir()
+	// video_segmenter range le MP4 traité dans uploads/done/
+	if err := os.MkdirAll(filepath.Join(uploads, "done"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"1", "2"} {
+		if err := os.WriteFile(filepath.Join(uploads, "done", id+".mp4"), []byte("video"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo := &cleanerFakePurger{oldIDs: []int64{1}, eligible: 1, total: 2}
+	cfg := cleanerTestCfg(streams, false)
+	cfg.UploadDir = uploads
+
+	cleanerBuild(t, repo, &cleanerFakeLocker{}, cfg).RunOnce(context.Background(), noopLogger())
+
+	if cleanerPathExists(filepath.Join(uploads, "done", "1.mp4")) {
+		t.Error("the original in done/ must be moved to the trash")
+	}
+	if !cleanerPathExists(filepath.Join(uploads, "done", "2.mp4")) {
+		t.Error("the original of another job must be kept")
+	}
+	if trash, _ := os.ReadDir(filepath.Join(uploads, ".trash")); len(trash) != 1 {
+		t.Errorf("expected 1 entry in the uploads trash, got %d", len(trash))
+	}
+}
+
 func TestCleaner_MissingOriginalUploadIsFine(t *testing.T) {
 	streams := t.TempDir()
 	uploads := t.TempDir() // video_segmenter a déjà supprimé le MP4

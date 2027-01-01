@@ -64,21 +64,32 @@ type Cleaner struct {
 }
 
 func NewCleaner(repo JobPurger, locker domain.Locker, cfg CleanerConfig) (*Cleaner, error) {
-	switch {
-	case cfg.StreamsDir == "":
-		return nil, errors.New("cleaner: streams dir is required")
-	case cfg.Interval <= 0:
-		return nil, errors.New("cleaner: interval must be positive")
-	case cfg.Retention < MinRetention:
-		return nil, fmt.Errorf("cleaner: retention %s is below the minimum %s", cfg.Retention, MinRetention)
-	case cfg.MaxPerRun <= 0:
-		return nil, errors.New("cleaner: max per run must be positive")
-	case cfg.MaxRatio <= 0 || cfg.MaxRatio > 1:
-		return nil, errors.New("cleaner: max ratio must be in ]0, 1]")
-	case cfg.TrashTTL <= 0:
-		return nil, errors.New("cleaner: trash ttl must be positive")
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
 	return &Cleaner{repo: repo, locker: locker, cfg: cfg, now: time.Now}, nil
+}
+
+// validate refuse les réglages dangereux ou absurdes, avant toute suppression.
+func (cfg CleanerConfig) validate() error {
+	checks := []struct {
+		invalid bool
+		msg     string
+	}{
+		{cfg.StreamsDir == "", "cleaner: streams dir is required"},
+		{cfg.Interval <= 0, "cleaner: interval must be positive"},
+		{cfg.Retention < MinRetention,
+			fmt.Sprintf("cleaner: retention %s is below the minimum %s", cfg.Retention, MinRetention)},
+		{cfg.MaxPerRun <= 0, "cleaner: max per run must be positive"},
+		{cfg.MaxRatio <= 0 || cfg.MaxRatio > 1, "cleaner: max ratio must be in ]0, 1]"},
+		{cfg.TrashTTL <= 0, "cleaner: trash ttl must be positive"},
+	}
+	for _, check := range checks {
+		if check.invalid {
+			return errors.New(check.msg)
+		}
+	}
+	return nil
 }
 
 // SetMetrics doit être appelé avant Start.
@@ -111,46 +122,21 @@ func (c *Cleaner) Start(ctx context.Context, log *logrus.Logger) {
 
 // RunOnce effectue un passage complet (verrou, garde-fous, purge).
 func (c *Cleaner) RunOnce(ctx context.Context, log *logrus.Logger) {
-	release, err := c.locker.Acquire(ctx, cleanupLockKey, 5*time.Minute)
-	if errors.Is(err, domain.ErrLockNotAcquired) {
-		log.Debug("cleanup_skipped_lock_held")
+	release, ok := c.acquireLock(ctx, log)
+	if !ok {
 		return
 	}
-	if err != nil {
-		c.metrics.CleanerError()
-		log.WithError(err).Error("cleanup_lock_failed")
-		return
-	}
-	defer func() {
-		if err := release(context.WithoutCancel(ctx)); err != nil {
-			log.WithError(err).Warn("cleanup_unlock_failed")
-		}
-	}()
+	defer release()
 
 	hours := int(c.cfg.Retention / time.Hour)
 
-	eligible, err := c.repo.CountOldDone(ctx, hours)
+	eligible, total, err := c.countJobs(ctx, hours)
 	if err != nil {
 		c.metrics.CleanerError()
 		log.WithError(err).Error("cleanup_count_failed")
 		return
 	}
-	counts, err := c.repo.CountByStatus(ctx)
-	if err != nil {
-		c.metrics.CleanerError()
-		log.WithError(err).Error("cleanup_count_failed")
-		return
-	}
-	var total int64
-	for _, n := range counts {
-		total += n
-	}
-
-	// garde-fou : une règle mal réglée viserait une grande partie des jobs d'un coup
-	if total >= minJobsForGuard && float64(eligible) > c.cfg.MaxRatio*float64(total) {
-		c.metrics.CleanerBlocked()
-		log.WithFields(logrus.Fields{"eligible": eligible, "total": total, "max_ratio": c.cfg.MaxRatio}).
-			Error("cleanup_blocked_too_many_jobs")
+	if c.blockedByGuard(log, eligible, total) {
 		return
 	}
 
@@ -167,7 +153,57 @@ func (c *Cleaner) RunOnce(ctx context.Context, log *logrus.Logger) {
 			Info("cleanup_dry_run")
 		return
 	}
+	c.purgeAll(ctx, log, ids, eligible)
+}
 
+// acquireLock prend le verrou distribué. ok=false : ne rien faire (autre instance, ou Redis en panne).
+func (c *Cleaner) acquireLock(ctx context.Context, log *logrus.Logger) (release func(), ok bool) {
+	unlock, err := c.locker.Acquire(ctx, cleanupLockKey, 5*time.Minute)
+	if errors.Is(err, domain.ErrLockNotAcquired) {
+		log.Debug("cleanup_skipped_lock_held")
+		return nil, false
+	}
+	if err != nil {
+		c.metrics.CleanerError()
+		log.WithError(err).Error("cleanup_lock_failed")
+		return nil, false
+	}
+	return func() {
+		if err := unlock(context.WithoutCancel(ctx)); err != nil {
+			log.WithError(err).Warn("cleanup_unlock_failed")
+		}
+	}, true
+}
+
+// countJobs retourne le nombre de jobs éligibles et le nombre total de jobs.
+func (c *Cleaner) countJobs(ctx context.Context, hours int) (eligible, total int64, err error) {
+	eligible, err = c.repo.CountOldDone(ctx, hours)
+	if err != nil {
+		return 0, 0, err
+	}
+	counts, err := c.repo.CountByStatus(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, n := range counts {
+		total += n
+	}
+	return eligible, total, nil
+}
+
+// blockedByGuard : une règle mal réglée viserait une grande partie des jobs d'un coup.
+func (c *Cleaner) blockedByGuard(log *logrus.Logger, eligible, total int64) bool {
+	if total < minJobsForGuard || float64(eligible) <= c.cfg.MaxRatio*float64(total) {
+		return false
+	}
+	c.metrics.CleanerBlocked()
+	log.WithFields(logrus.Fields{"eligible": eligible, "total": total, "max_ratio": c.cfg.MaxRatio}).
+		Error("cleanup_blocked_too_many_jobs")
+	return true
+}
+
+// purgeAll vide la corbeille périmée puis purge les jobs, en s'arrêtant si le contexte est annulé.
+func (c *Cleaner) purgeAll(ctx context.Context, log *logrus.Logger, ids []int64, eligible int64) {
 	c.purgeTrash(log)
 
 	deleted := 0
@@ -235,14 +271,30 @@ func (c *Cleaner) moveToTrash(id int64) error {
 	return os.Rename(src, dst) // même système de fichiers : instantané et atomique
 }
 
-// moveUploadToTrash met le MP4 d'origine (uploads/{id}.mp4) dans uploads/.trash/{id}-{ns}.mp4.del.
-// Absent (déjà supprimé par video_segmenter, par exemple) : rien à faire.
+// uploadSubdirs : où peut se trouver le MP4 d'origine. video_segmenter le range dans "done"
+// une fois traité ; "" désigne la racine du dossier d'upload.
+var uploadSubdirs = []string{"", "done"}
+
+// moveUploadToTrash met le MP4 d'origine du job dans uploads/.trash/{id}-{ns}.mp4.del.
+// Absent (déjà supprimé) : rien à faire.
 func (c *Cleaner) moveUploadToTrash(id int64) error {
 	if c.cfg.UploadDir == "" {
 		return nil
 	}
-	src := filepath.Join(c.cfg.UploadDir, fmt.Sprintf("%d.mp4", id))
+	for i, sub := range uploadSubdirs {
+		src := filepath.Join(c.cfg.UploadDir, sub, fmt.Sprintf("%d.mp4", id))
+		// "+ i" : deux originaux du même job ne doivent pas écraser le même nom
+		name := fmt.Sprintf("%d-%d.mp4.del", id, c.now().UnixNano()+int64(i))
+		if err := moveRegularFile(src, filepath.Join(c.cfg.UploadDir, trashDirName), name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
+// moveRegularFile déplace src vers trashDir/name. Absent : rien à faire.
+// Refuse les liens symboliques et les répertoires : on ne touche qu'à un vrai fichier.
+func moveRegularFile(src, trashDir, name string) error {
 	info, err := os.Lstat(src)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -250,17 +302,13 @@ func (c *Cleaner) moveUploadToTrash(id int64) error {
 	if err != nil {
 		return err
 	}
-	// ni lien symbolique, ni répertoire : on ne touche qu'à un vrai fichier
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%s is not a regular file", src)
 	}
-
-	trash := filepath.Join(c.cfg.UploadDir, trashDirName)
-	if err := os.MkdirAll(trash, 0o755); err != nil {
+	if err := os.MkdirAll(trashDir, 0o755); err != nil {
 		return err
 	}
-	dst := filepath.Join(trash, fmt.Sprintf("%d-%d.mp4.del", id, c.now().UnixNano()))
-	return os.Rename(src, dst)
+	return os.Rename(src, filepath.Join(trashDir, name))
 }
 
 // purgeTrash supprime définitivement les entrées plus vieilles que TrashTTL (flux et uploads).
@@ -282,18 +330,7 @@ func (c *Cleaner) purgeTrashDir(log *logrus.Logger, trash string, wantDir bool, 
 	}
 
 	for _, e := range entries {
-		if e.Type()&os.ModeSymlink != 0 || !valid.MatchString(e.Name()) {
-			continue
-		}
-		if wantDir != e.IsDir() {
-			continue
-		}
-		_, ts, _ := strings.Cut(strings.TrimSuffix(e.Name(), ".mp4.del"), "-")
-		nanos, err := strconv.ParseInt(ts, 10, 64)
-		if err != nil {
-			continue
-		}
-		if c.now().Sub(time.Unix(0, nanos)) < c.cfg.TrashTTL {
+		if !c.isExpiredTrashEntry(e, wantDir, valid) {
 			continue
 		}
 		path := filepath.Join(trash, e.Name())
@@ -302,4 +339,17 @@ func (c *Cleaner) purgeTrashDir(log *logrus.Logger, trash string, wantDir bool, 
 			log.WithError(err).WithField("path", path).Warn("cleanup_trash_remove_failed")
 		}
 	}
+}
+
+// isExpiredTrashEntry : entrée valide (nom attendu, bon type, pas un lien) plus vieille que TrashTTL.
+func (c *Cleaner) isExpiredTrashEntry(e os.DirEntry, wantDir bool, valid *regexp.Regexp) bool {
+	if e.Type()&os.ModeSymlink != 0 || !valid.MatchString(e.Name()) || wantDir != e.IsDir() {
+		return false
+	}
+	_, ts, _ := strings.Cut(strings.TrimSuffix(e.Name(), ".mp4.del"), "-")
+	nanos, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return false
+	}
+	return c.now().Sub(time.Unix(0, nanos)) >= c.cfg.TrashTTL
 }
